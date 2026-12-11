@@ -1,9 +1,14 @@
 import type { Metadata } from "next";
+import { DM_Sans, Hind_Siliguri, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 
+const display = Plus_Jakarta_Sans({ subsets: ["latin"], weight: ["700", "800"], variable: "--font-display" });
+const body = DM_Sans({ subsets: ["latin"], weight: ["400", "500", "700"], variable: "--font-body" });
+const bangla = Hind_Siliguri({ subsets: ["bengali"], weight: ["400", "600"], variable: "--font-bangla" });
+
 export const metadata: Metadata = {
-  title: "Prep404 Pay • bKash & Nagad Checkout",
-  description: "Standalone web checkout portal for Prep404 subscription passes via bKash and Nagad.",
+  title: "Prep404 Pay • Secure checkout",
+  description: "Upgrade your Prep404 plan with bKash, Nagad, Rocket or card.",
 };
 
 export default function RootLayout({
@@ -12,10 +17,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#0B0F19] text-[#F9FAFB] antialiased">
-        {children}
-      </body>
+    <html lang="en" className={`${display.variable} ${body.variable} ${bangla.variable}`}>
+      <body className="min-h-screen antialiased">{children}</body>
     </html>
   );
 }
