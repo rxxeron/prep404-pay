@@ -96,6 +96,8 @@ export default function StandalonePayPage() {
     pending: boolean;
   } | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+  const [gatewayBusy, setGatewayBusy] = useState<boolean>(false);
+  const [gatewayResult, setGatewayResult] = useState<{ status: string; invoice: string } | null>(null);
 
   const paidPlans = useMemo(() => plans.filter((p) => p.tier !== 'free' && p.priceBdt > 0), [plans]);
   const selectedPlan = useMemo(
@@ -106,6 +108,14 @@ export default function StandalonePayPage() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
+    const paymentParam = params.get('payment');
+    if (paymentParam) {
+      setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || '' });
+      params.delete('payment');
+      params.delete('invoice');
+      const rest = params.toString();
+      window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
+    }
     const planParam = params.get('plan');
     if (planParam) setSelectedSlug(planParam);
     const methodParam = params.get('method')?.toLowerCase();
@@ -245,6 +255,27 @@ export default function StandalonePayPage() {
     }
   };
 
+  const handleGatewayCheckout = async () => {
+    if (!accessToken || !selectedPlan) return;
+    setError(null);
+    setGatewayResult(null);
+    const phone = normalizeBdPhone(payerAccount);
+    setGatewayBusy(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/billing/gateway/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ planSlug: selectedPlan.slug, ...(isValidBdPhone(phone) ? { phone } : {}) }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.gatewayUrl) throw new Error(data.error || 'Could not start online payment.');
+      window.location.assign(data.gatewayUrl);
+    } catch (err: any) {
+      setError(err?.message || 'Could not start online payment.');
+      setGatewayBusy(false);
+    }
+  };
+
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken || !selectedPlan) return;
@@ -336,6 +367,43 @@ export default function StandalonePayPage() {
             <strong className="text-orange-400">Nagad</strong>, send the exact amount, and submit your TrxID.
           </p>
         </div>
+
+        {gatewayResult && (
+          <div
+            role="status"
+            className={`rounded-xl border p-4 text-sm ${
+              gatewayResult.status === 'success'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                : gatewayResult.status === 'pending'
+                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+            }`}
+          >
+            {gatewayResult.status === 'success' && 'Payment confirmed. Your plan is active now. Return to the Prep404 app.'}
+            {gatewayResult.status === 'pending' && 'Payment received and being confirmed. This usually takes under a minute; refresh to check.'}
+            {gatewayResult.status === 'cancelled' && 'Payment cancelled. You were not charged.'}
+            {gatewayResult.status === 'failed' && 'Payment failed. You were not charged. Please try again.'}
+            {gatewayResult.invoice && <span className="ml-1 opacity-70">({gatewayResult.invoice})</span>}
+          </div>
+        )}
+
+        {accessToken && selectedPlan && checkoutMode === 'live_gateway' && (
+          <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-5">
+            <div className="text-sm font-bold text-white">Pay online — fastest</div>
+            <p className="mt-1 text-xs text-gray-300">
+              bKash, Nagad, Rocket or card through SSLCommerz. Your plan activates as soon as the payment is confirmed.
+            </p>
+            <button
+              type="button"
+              onClick={handleGatewayCheckout}
+              disabled={gatewayBusy}
+              className="mt-4 w-full rounded-xl bg-orange-500 px-4 py-3 text-sm font-bold text-white transition hover:bg-orange-400 disabled:opacity-60"
+            >
+              {gatewayBusy ? 'Opening secure payment…' : `Pay ৳${selectedPlan.priceBdt} online`}
+            </button>
+            <p className="mt-3 text-[11px] text-gray-400">Or send money manually and submit your TrxID below.</p>
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
