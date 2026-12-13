@@ -1,0 +1,72 @@
+// Prep404 v2 billing API, shaped for this page. The page keeps its own Plan / Transaction types; this file maps the
+// v2 responses onto them so the UI didn't have to change.
+const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://api.prep404.app').replace(/\/+$/, '');
+
+export interface Plan { slug: string; tier: string; name: string; tagline: string; priceBdt: number; originalPriceBdt?: number | null;
+  billingPeriod: string; durationDays: number; badgeText?: string | null; features: string[] }
+export interface ManualAccounts { bkashNumber: string; bkashAccountType: string; nagadNumber: string; nagadAccountType: string; instructions: string }
+export interface Transaction { id: string; invoiceNumber: string; planSlug: string; planName: string; amountBdt: number; paymentMethod: string;
+  payerAccount?: string; providerTrxId?: string; status: string; createdAt: string }
+export interface Subscription { planSlug: string; tier: string; planName: string; status: string; expiresAt?: string | null }
+
+type V2Plan = { code: string; name: string; price_paisa: number | string; period_days: number; features: string[] };
+type V2Payment = { id: string; plan_code: string; provider: string; amount_paisa: number | string; status: string; created_at: string };
+
+const ACCOUNT_TYPE: Record<string, string> = { personal: 'Send Money (Personal)', merchant: 'Payment (Merchant)', agent: 'Cash Out (Agent)' };
+const FEATURE: Record<string, string> = { ai_tutor: 'Unlimited AI tutor', unlimited_mocks: 'Unlimited full mock exams', omr_packs: 'Printable OMR packs' };
+const bdt = (paisa: number | string) => Math.round(Number(paisa) / 100);
+export const invoiceOf = (paymentId: string) => `INV-${paymentId.slice(0, 8).toUpperCase()}`;
+const period = (days: number) => (days >= 28 && days <= 31 ? 'Monthly' : days >= 150 ? 'Full season' : `${days} days`);
+
+async function call<T>(path: string, token?: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.message || data.error || `request failed (${res.status})`), { status: res.status, code: data.error });
+  return data as T;
+}
+
+export async function loadPlans() {
+  const d = await call<{ plans: V2Plan[]; manualAccounts?: { bkashNumber: string; bkashAccountType: string; nagadNumber: string; nagadAccountType: string; instructions: string }; onlineAvailable?: boolean }>('/api/v2/billing/plans');
+  const plans: Plan[] = d.plans.map((p) => ({
+    slug: p.code, tier: Number(p.price_paisa) === 0 ? 'free' : p.code, name: p.name, tagline: '', priceBdt: bdt(p.price_paisa), originalPriceBdt: null,
+    billingPeriod: period(p.period_days), durationDays: p.period_days, badgeText: null,
+    features: p.features.map((f) => FEATURE[f] ?? f.replace(/_/g, ' ')),
+  }));
+  const a = d.manualAccounts;
+  const accounts: ManualAccounts | null = a ? { bkashNumber: a.bkashNumber, nagadNumber: a.nagadNumber, instructions: a.instructions,
+    bkashAccountType: ACCOUNT_TYPE[a.bkashAccountType] ?? a.bkashAccountType, nagadAccountType: ACCOUNT_TYPE[a.nagadAccountType] ?? a.nagadAccountType } : null;
+  return { plans, accounts, checkoutMode: d.onlineAvailable ? 'live_gateway' : 'manual_trxid' };
+}
+
+/** The signed-in learner's current access and recent payments. */
+export async function loadMine(token: string, plans: Plan[]) {
+  const d = await call<{ entitlements: { features: string[]; validUntil: string }; payments: V2Payment[] }>('/api/v2/billing/me', token);
+  const nameOf = (code: string) => plans.find((p) => p.slug === code)?.name ?? code;
+  const transactions: Transaction[] = d.payments.map((p) => ({
+    id: p.id, invoiceNumber: invoiceOf(p.id), planSlug: p.plan_code, planName: nameOf(p.plan_code), amountBdt: bdt(p.amount_paisa),
+    paymentMethod: p.provider === 'sslcommerz' ? 'Online' : p.provider === 'manual' ? 'Manual' : p.provider,
+    status: p.status === 'succeeded' ? 'verified' : p.status === 'pending' || p.status === 'under_review' ? 'pending' : 'failed', createdAt: p.created_at,
+  }));
+  const paid = d.payments.find((p) => p.status === 'succeeded');
+  const subscription: Subscription | null = d.entitlements.features.length && paid
+    ? { planSlug: paid.plan_code, tier: paid.plan_code, planName: nameOf(paid.plan_code), status: 'active', expiresAt: d.entitlements.validUntil } : null;
+  return { subscription, transactions };
+}
+
+/** Online checkout (SSLCommerz): returns the gateway page to send the learner to. */
+export async function startOnline(token: string, planCode: string, phone?: string) {
+  const d = await call<{ gatewayUrl?: string }>('/api/v2/billing/checkout', token, { planCode, provider: 'sslcommerz', ...(phone ? { phone } : {}) });
+  if (!d.gatewayUrl) throw new Error('Could not start online payment.');
+  return d.gatewayUrl;
+}
+
+/** Manual bKash / Nagad: open a payment, then submit the TrxID. Auto-approved when the wallet SMS already matched. */
+export async function submitManual(token: string, planCode: string, wallet: 'bkash' | 'nagad', phone: string, txnId: string) {
+  const p = await call<{ paymentId: string; amountPaisa: number }>('/api/v2/billing/checkout', token, { planCode, provider: 'manual', wallet, phone });
+  const r = await call<{ status: 'succeeded' | 'under_review' }>(`/api/v2/billing/payments/${p.paymentId}/manual`, token, { txnId });
+  return { paymentId: p.paymentId, invoiceNumber: invoiceOf(p.paymentId), amountBdt: bdt(p.amountPaisa), pending: r.status !== 'succeeded' };
+}

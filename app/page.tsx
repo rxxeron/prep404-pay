@@ -3,51 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AccessBar, useAccessPrefs } from './access-bar';
 import { bnDigits, dict, fmt } from './i18n';
+import { loadPlans, loadMine, startOnline, submitManual, type Plan, type ManualAccounts, type Transaction, type Subscription } from './api';
 
-interface Plan {
-  slug: string;
-  tier: string;
-  name: string;
-  tagline: string;
-  priceBdt: number;
-  originalPriceBdt?: number | null;
-  billingPeriod: string;
-  durationDays: number;
-  badgeText?: string | null;
-  features: string[];
-}
-
-interface ManualAccounts {
-  bkashNumber: string;
-  bkashAccountType: string;
-  nagadNumber: string;
-  nagadAccountType: string;
-  instructions: string;
-}
-
-interface Transaction {
-  id: string;
-  invoiceNumber: string;
-  planSlug: string;
-  planName: string;
-  amountBdt: number;
-  paymentMethod: string;
-  payerAccount?: string;
-  providerTrxId?: string;
-  status: string;
-  createdAt: string;
-}
-
-interface Subscription {
-  planSlug: string;
-  tier: string;
-  planName: string;
-  status: string;
-  expiresAt?: string | null;
-}
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://api.prep404.com').replace(/\/+$/, '');
-const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.com').replace(/\/+$/, '');
+const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.app').replace(/\/+$/, '');
 const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const TOKEN_STORAGE_KEY = 'prep404_web_pay_token';
@@ -65,6 +23,9 @@ function isValidBdPhone(raw: string): boolean {
 
 export default function StandalonePayPage() {
   const [plans, setPlans] = useState<Plan[]>([]);
+  const [entry, setEntry] = useState<'checking' | 'ok' | 'direct'>('checking');
+  const plansRef = React.useRef<Plan[]>([]);
+  plansRef.current = plans;
   const [accounts, setAccounts] = useState<ManualAccounts>({
     bkashNumber: '',
     bkashAccountType: 'Send Money (Personal)',
@@ -117,10 +78,18 @@ export default function StandalonePayPage() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const paymentParam = params.get('payment');
+    // Unlisted: opened from the app (token in the hash), a plan link, a gateway return, or an existing session.
+    const cameFromFlow = ['plan', 'status', 'payment', 'paymentId', 'method'].some((k) => params.has(k))
+      || window.location.hash.includes('access_token=') || !!sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    setEntry(cameFromFlow ? 'ok' : 'direct');
+    const v2Status = params.get('status');
+    const paymentParam = params.get('payment') ?? (v2Status ? (v2Status === 'succeeded' ? 'success' : v2Status) : null);
+    const v2Payment = params.get('paymentId');
     if (paymentParam) {
-      setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || '' });
+      setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || (v2Payment ? `INV-${v2Payment.slice(0, 8).toUpperCase()}` : '') });
       params.delete('payment');
+      params.delete('status');
+      params.delete('paymentId');
       params.delete('invoice');
       const rest = params.toString();
       window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
@@ -153,25 +122,20 @@ export default function StandalonePayPage() {
     (async () => {
       setLoadingPlans(true);
       try {
-        const res = await fetch(`${API_URL}/api/v1/billing/plans`);
-        const data = await res.json();
+        const data = await loadPlans();
         if (!active) return;
-        if (Array.isArray(data.plans)) {
-          setPlans(data.plans);
-          const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
-          if (paid.length > 0) {
-            setSelectedSlug((cur) => {
-              if (paid.some((p: Plan) => p.slug === cur)) return cur;
-              const loose = paid.find((p: Plan) => p.tier === cur || p.slug.startsWith(cur));
-              return loose ? loose.slug : paid[0].slug;
-            });
-          }
+        setPlans(data.plans);
+        const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
+        if (paid.length > 0) {
+          setSelectedSlug((cur) => {
+            if (paid.some((p: Plan) => p.slug === cur)) return cur;
+            const loose = paid.find((p: Plan) => p.tier === cur || p.slug.startsWith(cur));
+            return loose ? loose.slug : paid[0].slug;
+          });
         }
-        if (data.manualPaymentAccounts) setAccounts(data.manualPaymentAccounts);
-        if (data.checkoutMode) {
-          setCheckoutMode(data.checkoutMode);
-          if (data.checkoutMode === 'live_gateway') setTab('online');
-        }
+        if (data.accounts) setAccounts(data.accounts);
+        setCheckoutMode(data.checkoutMode);
+        if (data.checkoutMode === 'live_gateway') setTab('online');
       } catch {
         if (active) setError('Could not load plans from Prep404 API. Check your connection.');
       } finally {
@@ -200,14 +164,9 @@ export default function StandalonePayPage() {
         }
       }
 
-      const bRes = await fetch(`${API_URL}/api/v1/billing/my-subscription`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      });
-      if (bRes.ok) {
-        const bData = await bRes.json();
-        setSubscription(bData.subscription || null);
-        setTransactions(Array.isArray(bData.transactions) ? bData.transactions : []);
-      }
+      const mine = await loadMine(token, plansRef.current);
+      setSubscription(mine.subscription);
+      setTransactions(mine.transactions);
     } catch {
       // ignore transient errors
     }
@@ -215,7 +174,7 @@ export default function StandalonePayPage() {
 
   useEffect(() => {
     if (accessToken) void loadAccountAndBilling(accessToken);
-  }, [accessToken, loadAccountAndBilling]);
+  }, [accessToken, loadAccountAndBilling, plans]);
 
   const handlePasswordSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,14 +238,8 @@ export default function StandalonePayPage() {
     const phone = normalizeBdPhone(payerAccount);
     setGatewayBusy(true);
     try {
-      const res = await fetch(`${API_URL}/api/v1/billing/gateway/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ planSlug: selectedPlan.slug, ...(isValidBdPhone(phone) ? { phone } : {}) }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.gatewayUrl) throw new Error(data.error || 'Could not start online payment.');
-      window.location.assign(data.gatewayUrl);
+      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
+      window.location.assign(gatewayUrl);
     } catch (err: any) {
       setError(err?.message || 'Could not start online payment.');
       setGatewayBusy(false);
@@ -305,40 +258,16 @@ export default function StandalonePayPage() {
       setError('Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).');
       return;
     }
-    if (checkoutMode !== 'sandbox' && trx.length < 6) {
+    if (trx.length < 6) {
       setError(`Enter the full ${paymentMethod} Transaction ID (TrxID) from your confirmation SMS.`);
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await fetch(`${API_URL}/api/v1/billing/checkout`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          planSlug: selectedPlan.slug,
-          paymentMethod,
-          payerAccount: normalizedPhone,
-          ...(trx ? { providerTrxId: trx } : {}),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not submit payment.');
-      }
-
+      const r = await submitManual(accessToken, selectedPlan.slug, paymentMethod === 'bKash' ? 'bkash' : 'nagad', normalizedPhone, trx);
       setProviderTrxId('');
-      const pending = data.subscription?.status === 'pending' || data.transaction?.status === 'pending';
-      setSuccessInfo({
-        invoiceNumber: data.transaction?.invoiceNumber || 'INV',
-        trxId: data.transaction?.providerTrxId || trx,
-        method: paymentMethod,
-        amount: selectedPlan.priceBdt,
-        pending,
-      });
+      setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: r.amountBdt, pending: r.pending });
       await loadAccountAndBilling(accessToken);
     } catch (err: any) {
       setError(err?.message || 'Submission failed.');
@@ -479,6 +408,20 @@ export default function StandalonePayPage() {
       </section>
     );
   })();
+
+  if (entry !== 'ok') {
+    return (
+      <main className="flex min-h-screen items-center justify-center p-6 text-center">
+        {entry === 'direct' && (
+          <div className="max-w-sm">
+            <h1 className="font-display text-2xl font-extrabold">Prep404 Pay</h1>
+            <p className="mt-3 text-sm text-[var(--muted)]">Open Prep404 and choose a plan to pay. This page opens from there.</p>
+            <a href={WEB_URL} className="mt-6 inline-block rounded-xl bg-[var(--brand)] px-5 py-3 text-sm font-bold text-white">Go to Prep404</a>
+          </div>
+        )}
+      </main>
+    );
+  }
 
   return (
     <div className="min-h-screen pb-28">
@@ -753,7 +696,7 @@ export default function StandalonePayPage() {
                         <span className={label}>{t.trxid}</span>
                         <input
                           type="text"
-                          required={checkoutMode !== 'sandbox'}
+                          required
                           value={providerTrxId}
                           onChange={(e) => setProviderTrxId(e.target.value)}
                           placeholder={isBkash ? 'BL94X7K2PQ' : '73A9K2M1'}
