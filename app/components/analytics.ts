@@ -18,8 +18,11 @@ const GA_ID = process.env.NEXT_PUBLIC_GA_ID || "";
 const BLOCKED = new Set(["email", "phone", "name", "trxid", "password", "token"]);
 
 let ph: PostHog | null = null;
-let booted = false;
+let booting = false;
+let ready = false;
+let gaLoaded = false;
 let gaWanted = false;
+let storageBound = false;
 let pendingId: string | null = null;
 const queue: [AnalyticsEvent, Props][] = [];
 
@@ -42,9 +45,9 @@ export function setConsent(c: Consent) {
   else ph?.opt_out_capturing();
 }
 
-/** Landing calls this so GA4 is only ever used there. */
-export function enableGa() {
-  gaWanted = true;
+/** Landing calls this so GA4 is only ever active on the landing route (`/`). */
+export function enableGa(enabled = true) {
+  gaWanted = enabled;
 }
 
 function clean(props: Props) {
@@ -53,8 +56,17 @@ function clean(props: Props) {
   return out;
 }
 
+function bindStorageRevocation() {
+  if (storageBound || typeof window === "undefined") return;
+  storageBound = true;
+  window.addEventListener("storage", (e) => {
+    if (e.key === CONSENT_KEY && e.newValue !== "all") ph?.opt_out_capturing();
+  });
+}
+
 function loadGa() {
-  if (!GA_ID) return;
+  if (gaLoaded || !GA_ID) return;
+  gaLoaded = true;
   const w = window as GtagWin;
   const s = document.createElement("script");
   s.async = true;
@@ -71,41 +83,50 @@ function loadGa() {
 
 /** Loads PostHog (and GA4 when enabled and an ID is set) — only after consent. */
 export async function boot() {
-  if (booted || typeof window === "undefined" || getConsent() !== "all") return;
-  booted = true;
-  if (gaWanted) loadGa();
-  if (POSTHOG_KEY) {
-    const { default: posthog } = await import("posthog-js");
-    posthog.init(POSTHOG_KEY, {
-      api_host: POSTHOG_HOST,
-      person_profiles: "identified_only",
-      autocapture: false,
-      capture_pageview: true,
-      disable_session_recording: true,
-      mask_all_text: true,
-      mask_all_element_attributes: true,
-      session_recording: { maskAllInputs: true },
-    });
-    posthog.opt_in_capturing();
-    ph = posthog;
-    if (pendingId) ph.identify(pendingId);
+  if (ready || booting || typeof window === "undefined" || getConsent() !== "all") return;
+  bindStorageRevocation();
+  booting = true;
+  try {
+    if (gaWanted) loadGa();
+    if (POSTHOG_KEY) {
+      const { default: posthog } = await import("posthog-js");
+      if (getConsent() !== "all") return;
+      posthog.init(POSTHOG_KEY, {
+        api_host: POSTHOG_HOST,
+        person_profiles: "identified_only",
+        autocapture: false,
+        capture_pageview: true,
+        disable_session_recording: true,
+        mask_all_text: true,
+        mask_all_element_attributes: true,
+        session_recording: { maskAllInputs: true },
+      });
+      posthog.opt_in_capturing();
+      ph = posthog;
+      if (pendingId) ph.identify(pendingId);
+    }
+    ready = true;
+    for (const [e, p] of queue.splice(0)) track(e, p);
+  } catch {
+    // Failed chunk load stays retryable on next interaction / consent check.
+  } finally {
+    booting = false;
   }
-  for (const [e, p] of queue.splice(0)) track(e, p);
 }
 
 export function track(event: AnalyticsEvent, props: Props = {}) {
   if (typeof window === "undefined" || getConsent() !== "all") return;
-  if (!booted) {
+  if (!ready) {
     queue.push([event, props]);
     return;
   }
   const p = clean(props);
   ph?.capture(event, p);
-  (window as GtagWin).gtag?.("event", event, p);
+  if (gaWanted) (window as GtagWin).gtag?.("event", event, p);
 }
 
 /** Identify by Supabase user id only — never email or phone. */
 export function identify(supabaseUserId: string) {
   pendingId = supabaseUserId;
-  ph?.identify(supabaseUserId);
+  if (getConsent() === "all") ph?.identify(supabaseUserId);
 }

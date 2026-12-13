@@ -1,5 +1,6 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { boot, enableGa, getConsent, setConsent, track } from "./analytics";
 
@@ -16,19 +17,27 @@ const copy = {
   },
 };
 
-/** One consent banner; nothing analytics-related loads until "Accept". `ga` = landing only. */
+/** One consent banner; nothing analytics-related loads until "Accept". `ga` = landing root (`/`) only. */
 export default function ConsentBanner({ ga = false }: { ga?: boolean }) {
+  const pathname = usePathname();
+  const isLandingRoot = ga && (pathname === "/" || pathname === "");
   const [open, setOpen] = useState(false);
   const [lang, setLang] = useState<"en" | "bn">("en");
 
   useEffect(() => {
-    if (ga) enableGa();
+    const syncLang = () => setLang(document.documentElement.lang === "bn" ? "bn" : "en");
+    syncLang();
+    const obs = new MutationObserver(syncLang);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+    return () => obs.disconnect();
+  }, []);
+
+  useEffect(() => {
+    enableGa(isLandingRoot);
     const c = getConsent();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- read client-only storage after hydration
-    setLang(document.documentElement.lang === "bn" ? "bn" : "en");
     if (c === null) setOpen(true);
     else if (c === "all") void boot();
-    if (!ga) return;
+    if (!isLandingRoot) return;
 
     // Landing CTAs: any link carrying ?plan=… or pointing at /access-pass.
     const onClick = (e: MouseEvent) => {
@@ -43,7 +52,7 @@ export default function ConsentBanner({ ga = false }: { ga?: boolean }) {
     };
     document.addEventListener("click", onClick, true);
     return () => document.removeEventListener("click", onClick, true);
-  }, [ga]);
+  }, [isLandingRoot]);
 
   if (!open) return null;
   const t = copy[lang];
