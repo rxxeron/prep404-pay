@@ -1,55 +1,30 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { identify, track } from './components/analytics';
+import { AccessBar, useAccessPrefs } from './access-bar';
+import { bnDigits, dict, fmt } from './i18n';
+import { loadPlans, loadMine, startOnline, submitManual, type Plan, type ManualAccounts, type Transaction, type Subscription } from './api';
 
-interface Plan {
-  slug: string;
-  tier: string;
-  name: string;
-  tagline: string;
-  priceBdt: number;
-  originalPriceBdt?: number | null;
-  billingPeriod: string;
-  durationDays: number;
-  badgeText?: string | null;
-  features: string[];
-}
-
-interface ManualAccounts {
-  bkashNumber: string;
-  bkashAccountType: string;
-  nagadNumber: string;
-  nagadAccountType: string;
-  instructions: string;
-}
-
-interface Transaction {
-  id: string;
-  invoiceNumber: string;
-  planSlug: string;
-  planName: string;
-  amountBdt: number;
-  paymentMethod: string;
-  payerAccount?: string;
-  providerTrxId?: string;
-  status: string;
-  createdAt: string;
-}
-
-interface Subscription {
-  planSlug: string;
-  tier: string;
-  planName: string;
-  status: string;
-  expiresAt?: string | null;
-}
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://api.prep404.com').replace(/\/+$/, '');
-const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.com').replace(/\/+$/, '');
+const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.app').replace(/\/+$/, '');
 const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const TOKEN_STORAGE_KEY = 'prep404_web_pay_token';
 const APP_RETURN_URI = 'com.rxxxeron.prep404://billing-return';
+
+const SUPABASE_HOST = (() => {
+  try {
+    return SUPABASE_URL ? new URL(SUPABASE_URL).hostname : '';
+  } catch {
+    return '';
+  }
+})();
+
+function safeHttpsRedirect(raw: string): string {
+  const target = new URL(raw);
+  if (target.protocol !== 'https:') throw new Error('Unsafe redirect protocol');
+  return target.toString();
+}
 
 function normalizeBdPhone(raw: string): string {
   const digits = raw.replace(/\D/g, '');
@@ -63,6 +38,9 @@ function isValidBdPhone(raw: string): boolean {
 
 export default function StandalonePayPage() {
   const [plans, setPlans] = useState<Plan[]>([]);
+  const [entry, setEntry] = useState<'checking' | 'ok' | 'direct'>('checking');
+  const plansRef = React.useRef<Plan[]>([]);
+  plansRef.current = plans;
   const [accounts, setAccounts] = useState<ManualAccounts>({
     bkashNumber: '',
     bkashAccountType: 'Send Money (Personal)',
@@ -98,6 +76,13 @@ export default function StandalonePayPage() {
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [gatewayBusy, setGatewayBusy] = useState<boolean>(false);
   const [gatewayResult, setGatewayResult] = useState<{ status: string; invoice: string } | null>(null);
+  const [tab, setTab] = useState<'online' | 'manual'>('manual');
+  const [specialPlan, setSpecialPlan] = useState<'access' | 'free' | null>(null);
+  const [linkCopied, setLinkCopied] = useState<boolean>(false);
+  const [prefs, setPrefs] = useAccessPrefs();
+  const t = dict[prefs.lang];
+  const num = (v: string | number) => (prefs.lang === 'bn' ? bnDigits(String(v)) : String(v));
+  const money = (v: number) => `৳${num(v.toLocaleString('en-US'))}`;
 
   const paidPlans = useMemo(() => plans.filter((p) => p.tier !== 'free' && p.priceBdt > 0), [plans]);
   const selectedPlan = useMemo(
@@ -105,19 +90,36 @@ export default function StandalonePayPage() {
     [paidPlans, selectedSlug],
   );
 
+  const viewedPlan = specialPlan ?? selectedPlan?.slug ?? null;
+  useEffect(() => {
+    if (viewedPlan) track('checkout_viewed', { plan: viewedPlan });
+  }, [viewedPlan]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const paymentParam = params.get('payment');
+    // Unlisted: opened from the app (token in the hash), a plan link, a gateway return, or an existing session.
+    const cameFromFlow = ['plan', 'status', 'payment', 'paymentId', 'method'].some((k) => params.has(k))
+      || window.location.hash.includes('access_token=') || !!sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    setEntry(cameFromFlow ? 'ok' : 'direct');
+    const v2Status = params.get('status');
+    const paymentParam = params.get('payment') ?? (v2Status ? (v2Status === 'succeeded' ? 'success' : v2Status) : null);
+    const v2Payment = params.get('paymentId');
     if (paymentParam) {
-      setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || '' });
+      setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || (v2Payment ? `INV-${v2Payment.slice(0, 8).toUpperCase()}` : '') });
+      track('payment_result', { status: paymentParam });
+    }
+    if (['payment', 'status', 'paymentId', 'invoice'].some((k) => params.has(k))) {
       params.delete('payment');
+      params.delete('status');
+      params.delete('paymentId');
       params.delete('invoice');
       const rest = params.toString();
       window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
     }
     const planParam = params.get('plan');
-    if (planParam) setSelectedSlug(planParam);
+    if (planParam === 'access' || planParam === 'free') setSpecialPlan(planParam);
+    else if (planParam) setSelectedSlug(planParam);
     const methodParam = params.get('method')?.toLowerCase();
     if (methodParam === 'nagad') setPaymentMethod('Nagad');
     if (methodParam === 'bkash') setPaymentMethod('bKash');
@@ -143,18 +145,20 @@ export default function StandalonePayPage() {
     (async () => {
       setLoadingPlans(true);
       try {
-        const res = await fetch(`${API_URL}/api/v1/billing/plans`);
-        const data = await res.json();
+        const data = await loadPlans();
         if (!active) return;
-        if (Array.isArray(data.plans)) {
-          setPlans(data.plans);
-          const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
-          if (paid.length > 0) {
-            setSelectedSlug((cur) => (paid.some((p: Plan) => p.slug === cur) ? cur : paid[0].slug));
-          }
+        setPlans(data.plans);
+        const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
+        if (paid.length > 0) {
+          setSelectedSlug((cur) => {
+            if (paid.some((p: Plan) => p.slug === cur)) return cur;
+            const loose = paid.find((p: Plan) => p.tier === cur || p.slug.startsWith(cur));
+            return loose ? loose.slug : paid[0].slug;
+          });
         }
-        if (data.manualPaymentAccounts) setAccounts(data.manualPaymentAccounts);
-        if (data.checkoutMode) setCheckoutMode(data.checkoutMode);
+        if (data.accounts) setAccounts(data.accounts);
+        setCheckoutMode(data.checkoutMode);
+        if (data.checkoutMode === 'live_gateway') setTab('online');
       } catch {
         if (active) setError('Could not load plans from Prep404 API. Check your connection.');
       } finally {
@@ -180,17 +184,13 @@ export default function StandalonePayPage() {
         if (uRes.ok) {
           const uData = await uRes.json();
           if (uData?.email) setUserEmail(uData.email);
+          if (uData?.id) identify(uData.id);
         }
       }
 
-      const bRes = await fetch(`${API_URL}/api/v1/billing/my-subscription`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      });
-      if (bRes.ok) {
-        const bData = await bRes.json();
-        setSubscription(bData.subscription || null);
-        setTransactions(Array.isArray(bData.transactions) ? bData.transactions : []);
-      }
+      const mine = await loadMine(token, plansRef.current);
+      setSubscription(mine.subscription);
+      setTransactions(mine.transactions);
     } catch {
       // ignore transient errors
     }
@@ -198,7 +198,7 @@ export default function StandalonePayPage() {
 
   useEffect(() => {
     if (accessToken) void loadAccountAndBilling(accessToken);
-  }, [accessToken, loadAccountAndBilling]);
+  }, [accessToken, loadAccountAndBilling, plans]);
 
   const handlePasswordSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,12 +228,17 @@ export default function StandalonePayPage() {
   };
 
   const handleGoogleSignIn = () => {
-    if (!SUPABASE_URL) {
+    if (!SUPABASE_URL || !SUPABASE_HOST) {
       setError('Supabase web sign-in is not configured for this checkout portal.');
       return;
     }
-    const redirectTo = window.location.origin + window.location.pathname + window.location.search;
-    window.location.href = `${SUPABASE_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(redirectTo)}`;
+    const redirectUrl = new URL(window.location.pathname, window.location.origin);
+    const plan = new URLSearchParams(window.location.search).get('plan');
+    if (plan) redirectUrl.searchParams.set('plan', plan);
+    const authUrl = new URL('/auth/v1/authorize', SUPABASE_URL);
+    authUrl.searchParams.set('provider', 'google');
+    authUrl.searchParams.set('redirect_to', redirectUrl.toString());
+    window.location.assign(safeHttpsRedirect(authUrl.toString()));
   };
 
   const handleSignOut = () => {
@@ -259,18 +264,14 @@ export default function StandalonePayPage() {
     if (!accessToken || !selectedPlan) return;
     setError(null);
     setGatewayResult(null);
+    track('payment_started', { method: 'gateway' });
     const phone = normalizeBdPhone(payerAccount);
     setGatewayBusy(true);
     try {
-      const res = await fetch(`${API_URL}/api/v1/billing/gateway/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ planSlug: selectedPlan.slug, ...(isValidBdPhone(phone) ? { phone } : {}) }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.gatewayUrl) throw new Error(data.error || 'Could not start online payment.');
-      window.location.assign(data.gatewayUrl);
+      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
+      window.location.assign(safeHttpsRedirect(gatewayUrl));
     } catch (err: any) {
+      track('payment_result', { status: 'failed' });
       setError(err?.message || 'Could not start online payment.');
       setGatewayBusy(false);
     }
@@ -288,42 +289,21 @@ export default function StandalonePayPage() {
       setError('Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).');
       return;
     }
-    if (checkoutMode !== 'sandbox' && trx.length < 6) {
+    if (trx.length < 6) {
       setError(`Enter the full ${paymentMethod} Transaction ID (TrxID) from your confirmation SMS.`);
       return;
     }
 
     setSubmitting(true);
+    track('payment_started', { method: paymentMethod.toLowerCase() });
     try {
-      const res = await fetch(`${API_URL}/api/v1/billing/checkout`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          planSlug: selectedPlan.slug,
-          paymentMethod,
-          payerAccount: normalizedPhone,
-          ...(trx ? { providerTrxId: trx } : {}),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not submit payment.');
-      }
-
+      const r = await submitManual(accessToken, selectedPlan.slug, paymentMethod === 'bKash' ? 'bkash' : 'nagad', normalizedPhone, trx);
       setProviderTrxId('');
-      const pending = data.subscription?.status === 'pending' || data.transaction?.status === 'pending';
-      setSuccessInfo({
-        invoiceNumber: data.transaction?.invoiceNumber || 'INV',
-        trxId: data.transaction?.providerTrxId || trx,
-        method: paymentMethod,
-        amount: selectedPlan.priceBdt,
-        pending,
-      });
+      track('payment_result', { status: r.pending ? 'pending' : 'success' });
+      setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: r.amountBdt, pending: r.pending });
       await loadAccountAndBilling(accessToken);
     } catch (err: any) {
+      track('payment_result', { status: 'failed' });
       setError(err?.message || 'Submission failed.');
     } finally {
       setSubmitting(false);
@@ -333,438 +313,552 @@ export default function StandalonePayPage() {
   const isBkash = paymentMethod === 'bKash';
   const activeNumber = isBkash ? accounts.bkashNumber : accounts.nagadNumber;
   const activeAccountType = isBkash ? accounts.bkashAccountType : accounts.nagadAccountType;
-  const isMerchantPayment =
-    activeAccountType.toLowerCase().includes('merchant') || activeAccountType.toLowerCase().includes('payment');
+  const isMerchant = /\bmerchant\b/i.test(activeAccountType);
   const ussdCode = isBkash ? '*247#' : '*167#';
-  const actionVerb = isMerchantPayment ? 'Payment' : 'Send Money';
+  const onlineAvailable = checkoutMode === 'live_gateway';
+  const trxClean = providerTrxId.trim();
+  const trxLooksRight = /^[A-Za-z0-9]{8,12}$/.test(trxClean);
+  const discount =
+    selectedPlan?.originalPriceBdt && selectedPlan.originalPriceBdt > selectedPlan.priceBdt
+      ? selectedPlan.originalPriceBdt - selectedPlan.priceBdt
+      : 0;
+  const savePct = selectedPlan && discount ? Math.round((discount / (selectedPlan.originalPriceBdt as number)) * 100) : 0;
+  const done = successInfo ? !successInfo.pending : gatewayResult?.status === 'success';
+
+  const card = 'rounded-3xl border border-[var(--line)] bg-[var(--card)]';
+  const input =
+    'h-12 w-full rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 text-[var(--ink)] outline-none placeholder:text-[var(--muted)]/70 focus:border-[var(--brand)]';
+  const label = 'mb-1.5 block text-sm font-bold';
+
+  const shareLink = async () => {
+    const url = `${window.location.origin}${window.location.pathname}?plan=${selectedPlan?.slug ?? ''}`;
+    try {
+      if (navigator.share) await navigator.share({ title: 'Prep404', url });
+      else {
+        await navigator.clipboard.writeText(url);
+        setLinkCopied(true);
+        setTimeout(() => setLinkCopied(false), 2000);
+      }
+    } catch {
+      // user cancelled share
+    }
+  };
+
+  const resetResult = () => {
+    setGatewayResult(null);
+    setSuccessInfo(null);
+    setError(null);
+    setGatewayBusy(false);
+  };
+
+  const primaryAction = () => {
+    if (tab === 'online') void handleGatewayCheckout();
+  };
+
+  // ---------- Result screens ----------
+  const resultView = (() => {
+    const status = successInfo
+      ? successInfo.pending
+        ? 'pending'
+        : 'success'
+      : gatewayResult?.status;
+    if (!status) return null;
+    const invoice = successInfo?.invoiceNumber || gatewayResult?.invoice || '';
+    const tone =
+      status === 'success'
+        ? { bg: 'var(--ok-soft)', fg: 'var(--ok)', icon: '✓', title: t.successTitle, body: t.successBody }
+        : status === 'pending'
+          ? { bg: 'var(--soft)', fg: 'var(--brand)', icon: '…', title: t.verifyingTitle, body: t.verifyingBody }
+          : {
+              bg: 'var(--bad-soft)',
+              fg: 'var(--bad)',
+              icon: '!',
+              title: status === 'cancelled' ? t.cancelledTitle : t.failedTitle,
+              body: t.failedBody,
+            };
+    return (
+      <section role="status" aria-live="polite" className={`${card} mx-auto max-w-lg p-8 text-center sm:p-10`}>
+        <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full" style={{ background: tone.bg }}>
+          <span
+            className={`flex h-14 w-14 items-center justify-center rounded-full text-2xl font-extrabold text-white ${status === 'pending' ? 'animate-pulse' : ''}`}
+            style={{ background: tone.fg }}
+          >
+            {tone.icon}
+          </span>
+        </div>
+        <h1 className="font-display mt-6 text-3xl font-extrabold">{tone.title}</h1>
+        <p className="mt-2 text-[var(--muted)]">{tone.body}</p>
+        {invoice && (
+          <p className="mt-3 inline-block rounded-full bg-[var(--soft)] px-3 py-1 font-mono text-sm">
+            {t.invoice} {invoice}
+          </p>
+        )}
+        {status === 'pending' && successInfo && (
+          <ul className="mx-auto mt-6 max-w-xs space-y-2 text-left text-sm">
+            {[t.chkTrx, t.chkAmount, t.chkSender].map((c, i) => (
+              <li key={c} className="flex items-center gap-2.5">
+                <span
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold text-white"
+                  style={{ background: i === 0 ? 'var(--ok)' : 'var(--line)' }}
+                >
+                  {i === 0 ? '✓' : ''}
+                </span>
+                {c}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-8 space-y-3">
+          {status === 'success' || status === 'pending' ? (
+            <a
+              href={APP_RETURN_URI}
+              className="block rounded-2xl bg-[var(--brand)] px-5 py-3.5 font-bold text-white hover:brightness-105"
+            >
+              {t.openApp}
+            </a>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={resetResult}
+                className="w-full rounded-2xl bg-[var(--brand)] px-5 py-3.5 font-bold text-white hover:brightness-105"
+              >
+                {t.tryAgain}
+              </button>
+              <button
+                type="button"
+                onClick={() => void shareLink()}
+                className="w-full rounded-2xl border border-[var(--line)] px-5 py-3.5 font-bold"
+              >
+                {linkCopied ? t.linkCopied : t.shareLink}
+              </button>
+              <a
+                href={`${WEB_URL}/access-pass`}
+                className="block rounded-2xl bg-[var(--ok-soft)] px-5 py-3.5 text-sm font-medium text-[var(--ok)]"
+              >
+                {t.moneyTight}
+              </a>
+            </>
+          )}
+        </div>
+      </section>
+    );
+  })();
+
+  if (entry !== 'ok') {
+    return (
+      <main className="flex min-h-screen items-center justify-center p-6 text-center">
+        {entry === 'direct' && (
+          <div className="max-w-sm">
+            <h1 className="font-display text-2xl font-extrabold">Prep404 Pay</h1>
+            <p className="mt-3 text-sm text-[var(--muted)]">Open Prep404 and choose a plan to pay. This page opens from there.</p>
+            <a href={WEB_URL} className="mt-6 inline-block rounded-xl bg-[var(--brand)] px-5 py-3 text-sm font-bold text-white">Go to Prep404</a>
+          </div>
+        )}
+      </main>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-[#0B0F19] text-[#F9FAFB]">
-      <header className="border-b border-gray-800 bg-[#0B0F19]/90 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-5 py-4">
+    <div className="min-h-screen pb-28">
+      <header className="sticky top-0 z-40 border-b border-[var(--line)] bg-[var(--card)]/90 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4">
           <a href={WEB_URL} className="flex items-center gap-2.5">
-            <span className="text-lg font-extrabold tracking-tight text-white">
-              Prep<span className="text-[#F28C28]">404</span>
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--brand)] font-display text-lg font-extrabold text-white">
+              4
             </span>
-            <span className="rounded-md border border-[#F28C28]/30 bg-[#F28C28]/10 px-2 py-0.5 text-[10px] font-bold uppercase text-[#F28C28]">
-              Pay Portal
+            <span className="font-display text-xl font-extrabold">Prep404</span>
+            <span className="hidden items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-bold text-[var(--ok)] sm:inline-flex">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
+              {t.secure}
             </span>
           </a>
-          <a
-            href={APP_RETURN_URI}
-            className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-500/25"
-          >
-            Return to Prep404 App
-          </a>
+          <ol className="hidden items-center gap-3 text-sm md:flex" aria-label="Progress">
+            {[t.stepPlan, t.stepPay, t.stepDone].map((s, i) => {
+              const state = done ? 'done' : i === 0 ? 'done' : i === 1 ? 'now' : 'next';
+              return (
+                <li key={s} className="flex items-center gap-2" aria-current={state === 'now' ? 'step' : undefined}>
+                  {i > 0 && <span className={`h-0.5 w-10 ${state === 'next' ? 'bg-[var(--line)]' : 'bg-[var(--brand)]'}`} />}
+                  <span
+                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${
+                      state === 'next' ? 'bg-[var(--soft)] text-[var(--muted)]' : 'bg-[var(--brand)] text-white'
+                    }`}
+                  >
+                    {state === 'done' ? '✓' : num(i + 1)}
+                  </span>
+                  <span className={state === 'now' ? 'font-bold' : 'text-[var(--muted)]'}>{s}</span>
+                </li>
+              );
+            })}
+          </ol>
+          {accessToken && userEmail ? (
+            <span className="hidden max-w-[220px] truncate rounded-full bg-[var(--soft)] px-3 py-1.5 text-sm sm:block">{userEmail}</span>
+          ) : (
+            <span className="hidden text-sm text-[var(--muted)] sm:block">{t.help}</span>
+          )}
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl space-y-7 px-5 py-8">
-        <div>
-          <h1 className="text-2xl font-extrabold text-white sm:text-3xl">Prep404 Pass Payment Gateway</h1>
-          <p className="mt-1.5 text-sm text-gray-400">
-            Select your pass, choose <strong className="text-pink-400">bKash</strong> or{' '}
-            <strong className="text-orange-400">Nagad</strong>, send the exact amount, and submit your TrxID.
-          </p>
-        </div>
-
-        {gatewayResult && (
-          <div
-            role="status"
-            className={`rounded-xl border p-4 text-sm ${
-              gatewayResult.status === 'success'
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                : gatewayResult.status === 'pending'
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
-            }`}
-          >
-            {gatewayResult.status === 'success' && 'Payment confirmed. Your plan is active now. Return to the Prep404 app.'}
-            {gatewayResult.status === 'pending' && 'Payment received and being confirmed. This usually takes under a minute; refresh to check.'}
-            {gatewayResult.status === 'cancelled' && 'Payment cancelled. You were not charged.'}
-            {gatewayResult.status === 'failed' && 'Payment failed. You were not charged. Please try again.'}
-            {gatewayResult.invoice && <span className="ml-1 opacity-70">({gatewayResult.invoice})</span>}
-          </div>
-        )}
-
-        {accessToken && selectedPlan && checkoutMode === 'live_gateway' && (
-          <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-5">
-            <div className="text-sm font-bold text-white">Pay online — fastest</div>
-            <p className="mt-1 text-xs text-gray-300">
-              bKash, Nagad, Rocket or card through SSLCommerz. Your plan activates as soon as the payment is confirmed.
-            </p>
-            <button
-              type="button"
-              onClick={handleGatewayCheckout}
-              disabled={gatewayBusy}
-              className="mt-4 w-full rounded-xl bg-orange-500 px-4 py-3 text-sm font-bold text-white transition hover:bg-orange-400 disabled:opacity-60"
-            >
-              {gatewayBusy ? 'Opening secure payment…' : `Pay ৳${selectedPlan.priceBdt} online`}
-            </button>
-            <p className="mt-3 text-[11px] text-gray-400">Or send money manually and submit your TrxID below.</p>
-          </div>
-        )}
-
+      <main className="mx-auto max-w-6xl px-5 py-10">
         {error && (
-          <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <div role="alert" className="mb-6 rounded-2xl bg-[var(--bad-soft)] p-4 text-sm font-medium text-[var(--bad)]">
             {error}
           </div>
         )}
 
-        {successInfo && (
-          <div
-            role="status"
-            className="space-y-4 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-6 text-sm text-emerald-100"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-base font-extrabold text-white">
-                {successInfo.pending ? 'Payment Submitted for Verification' : 'Pass Activated!'}
-              </div>
-              <span className="rounded-lg bg-emerald-500/20 px-3 py-1 font-mono text-xs font-bold text-emerald-300">
-                {successInfo.invoiceNumber}
-              </span>
-            </div>
-            <p className="text-xs leading-relaxed text-emerald-100/90">
-              {successInfo.method} · ৳{successInfo.amount} · TrxID{' '}
-              <span className="font-mono font-bold text-white">{successInfo.trxId}</span>.{' '}
-              {successInfo.pending
-                ? 'Our verification team will confirm your TrxID shortly and unlock your subscription automatically.'
-                : 'Your Prep404 subscription is now active.'}
-            </p>
-            <div className="flex flex-wrap items-center gap-3">
-              <a
-                href={APP_RETURN_URI}
-                className="inline-flex items-center rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
-              >
-                Return to Prep404 App
-              </a>
-              <span className="text-[11px] text-emerald-200/80">
-                The app refreshes automatically when you return.
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Step 1: Plan Selector */}
-        <section className="space-y-3">
-          <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">1. Choose Your Plan</h2>
-          {loadingPlans ? (
-            <div className="rounded-2xl border border-gray-800 bg-gray-900/60 p-6 text-sm text-gray-400">Loading plans…</div>
-          ) : (
-            <div className="grid gap-4 sm:grid-cols-2">
-              {paidPlans.map((plan) => {
-                const selected = selectedPlan?.slug === plan.slug;
-                return (
-                  <button
-                    key={plan.slug}
-                    type="button"
-                    onClick={() => setSelectedSlug(plan.slug)}
-                    className={`rounded-2xl border p-5 text-left transition ${
-                      selected
-                        ? 'border-[#F28C28] bg-[#F28C28]/10'
-                        : 'border-gray-800 bg-gray-900/60 hover:border-gray-700'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-base font-bold text-white">{plan.name}</div>
-                        <div className="mt-0.5 text-xs text-gray-400">{plan.tagline}</div>
-                      </div>
-                      {plan.badgeText && (
-                        <span className="rounded-md bg-[#F28C28]/20 px-2 py-0.5 text-[10px] font-bold text-[#F28C28]">
-                          {plan.badgeText}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-3 flex items-baseline gap-2">
-                      <span className="text-2xl font-extrabold text-white">৳{plan.priceBdt}</span>
-                      {plan.originalPriceBdt && plan.originalPriceBdt > plan.priceBdt && (
-                        <span className="text-xs text-gray-500 line-through">৳{plan.originalPriceBdt}</span>
-                      )}
-                      <span className="text-xs text-gray-400">/ {plan.billingPeriod}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* Step 2: Student Account */}
-        <section className="rounded-2xl border border-gray-800 bg-gray-900/60 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">2. Student Account</h2>
-              <p className="mt-1 text-sm text-gray-300">
-                {accessToken
-                  ? `Signed in${userEmail ? ` as ${userEmail}` : ''} · Current pass: ${subscription?.planName || 'Free'} (${subscription?.status || 'active'})`
-                  : 'Sign in with the same Prep404 account you use in the mobile app.'}
-              </p>
-            </div>
-            {accessToken && (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="rounded-lg border border-gray-700 px-3 py-1.5 text-xs text-gray-300 hover:border-gray-500"
-              >
-                Switch Account
-              </button>
-            )}
-          </div>
-
-          {!accessToken && (
-            <div className="mt-5 grid gap-5 md:grid-cols-2">
-              <form onSubmit={handlePasswordSignIn} className="space-y-3">
-                <input
-                  type="email"
-                  required
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="Account email"
-                  className="h-11 w-full rounded-xl border border-gray-700 bg-[#0B0F19] px-3.5 text-sm text-white outline-none focus:border-[#F28C28]"
-                />
-                <input
-                  type="password"
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Password"
-                  className="h-11 w-full rounded-xl border border-gray-700 bg-[#0B0F19] px-3.5 text-sm text-white outline-none focus:border-[#F28C28]"
-                />
-                <button
-                  type="submit"
-                  disabled={authBusy}
-                  className="h-11 w-full rounded-xl bg-[#F28C28] text-sm font-bold text-slate-950 hover:bg-[#ff9c3f] disabled:opacity-50"
-                >
-                  {authBusy ? 'Signing in…' : 'Sign In with Email'}
-                </button>
-              </form>
-
-              <div className="flex flex-col justify-center gap-3 rounded-xl border border-gray-800 bg-[#0B0F19]/60 p-4">
-                <p className="text-xs text-gray-400">Signed in with Google in the Prep404 app?</p>
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
-                  className="h-11 rounded-xl border border-gray-600 bg-white px-4 text-sm font-bold text-gray-900 hover:bg-gray-100"
-                >
-                  Continue with Google
-                </button>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Step 3: Branded bKash / Nagad Checkout Card */}
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">
-              3. Pay with {paymentMethod}
-            </h2>
-            <div className="inline-flex rounded-xl border border-gray-800 bg-gray-900 p-1">
-              <button
-                type="button"
-                onClick={() => setPaymentMethod('bKash')}
-                className={`rounded-lg px-5 py-2 text-xs font-extrabold transition ${
-                  isBkash ? 'bg-[#E2136E] text-white shadow-md shadow-[#E2136E]/30' : 'text-gray-400 hover:text-white'
-                }`}
-              >
-                bKash
-              </button>
-              <button
-                type="button"
-                onClick={() => setPaymentMethod('Nagad')}
-                className={`rounded-lg px-5 py-2 text-xs font-extrabold transition ${
-                  !isBkash ? 'bg-gradient-to-r from-[#EC1D24] to-[#F7941D] text-white shadow-md shadow-[#F7941D]/30' : 'text-gray-400 hover:text-white'
-                }`}
-              >
-                Nagad
-              </button>
-            </div>
-          </div>
-
-          <div
-            className={`overflow-hidden rounded-3xl border shadow-2xl ${
-              isBkash ? 'border-[#E2136E]/40 bg-[#140A12]' : 'border-[#F7941D]/40 bg-[#160D09]'
-            }`}
-          >
-            <div
-              className={`flex flex-wrap items-center justify-between gap-4 px-6 py-5 ${
-                isBkash
-                  ? 'bg-gradient-to-r from-[#E2136E] to-[#B80D58]'
-                  : 'bg-gradient-to-r from-[#EC1D24] to-[#F7941D]'
-              }`}
+        {resultView ? (
+          resultView
+        ) : specialPlan ? (
+          <section className={`${card} mx-auto max-w-lg p-8 text-center sm:p-10`}>
+            <h1 className="font-display text-3xl font-extrabold">
+              {specialPlan === 'access' ? t.accessTitle : t.freeTitle}
+            </h1>
+            <p className="mt-3 text-[var(--muted)]">{specialPlan === 'access' ? t.accessBody : t.freeBody}</p>
+            <a
+              href={specialPlan === 'access' ? `${WEB_URL}/access-pass` : APP_RETURN_URI}
+              className="mt-8 block rounded-2xl px-5 py-3.5 font-bold text-white"
+              style={{ background: specialPlan === 'access' ? 'var(--ok)' : 'var(--brand)' }}
             >
-              <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white text-sm font-black tracking-tight shadow-sm">
-                  <span className={isBkash ? 'text-[#E2136E]' : 'text-[#EC1D24]'}>
-                    {isBkash ? 'bKash' : 'নগদ'}
-                  </span>
-                </div>
-                <div>
-                  <div className="text-base font-extrabold text-white">
-                    {isBkash ? 'bKash Payment Checkout' : 'Nagad Payment Checkout'}
-                  </div>
-                  <div className="text-xs text-white/90">
-                    Prep404 · {activeAccountType}
-                  </div>
-                </div>
+              {specialPlan === 'access' ? t.accessCta : t.openApp}
+            </a>
+          </section>
+        ) : (
+          <div className="grid gap-8 lg:grid-cols-[1fr_380px]">
+            <div className="space-y-8">
+              <div>
+                <h1 className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">
+                  {t.upgradeTo} {selectedPlan?.name ?? 'Prep404'}
+                </h1>
+                <p className="mt-3 text-[var(--muted)]">{t.subtitle}</p>
               </div>
-              <div className="rounded-2xl bg-black/25 px-4 py-2 text-right backdrop-blur-sm">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-white/80">Total Payable</div>
-                <div className="text-xl font-black text-white">৳{selectedPlan?.priceBdt ?? 0}</div>
-              </div>
-            </div>
 
-            <div className="grid gap-6 p-6 lg:grid-cols-2">
-              <div className="space-y-4">
-                <div className="rounded-2xl border border-white/10 bg-black/35 p-4">
-                  <div className="flex items-center justify-between text-xs text-gray-300">
-                    <span>{paymentMethod} Account ({activeAccountType})</span>
-                    <span className="font-mono text-[11px] text-gray-400">USSD: {ussdCode}</span>
-                  </div>
-                  <div className="mt-2 flex items-center justify-between gap-3">
-                    <span className="font-mono text-2xl font-black tracking-wide text-white">
-                      {activeNumber || 'Number not configured'}
-                    </span>
-                    {activeNumber && (
+              {/* Plans */}
+              {loadingPlans ? (
+                <div className={`${card} p-6 text-[var(--muted)]`}>{t.loadingPlans}</div>
+              ) : (
+                <div role="radiogroup" aria-label={t.stepPlan} className="grid gap-4 sm:grid-cols-3">
+                  {paidPlans.map((plan) => {
+                    const selected = selectedPlan?.slug === plan.slug;
+                    const pct =
+                      plan.originalPriceBdt && plan.originalPriceBdt > plan.priceBdt
+                        ? Math.round(((plan.originalPriceBdt - plan.priceBdt) / plan.originalPriceBdt) * 100)
+                        : 0;
+                    return (
                       <button
+                        key={plan.slug}
                         type="button"
-                        onClick={() => void copyText(activeNumber, paymentMethod)}
-                        className={`rounded-xl px-3.5 py-2 text-xs font-bold text-white transition ${
-                          isBkash ? 'bg-[#E2136E] hover:bg-[#c81061]' : 'bg-[#EC1D24] hover:bg-[#d1181e]'
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => setSelectedSlug(plan.slug)}
+                        className={`relative rounded-3xl border-2 bg-[var(--card)] p-5 text-left transition ${
+                          selected ? 'border-[var(--brand)] shadow-lg shadow-[var(--brand)]/10' : 'border-[var(--line)] hover:border-[var(--muted)]/40'
                         }`}
                       >
-                        {copiedLabel === paymentMethod ? 'Copied!' : 'Copy Number'}
+                        <span
+                          className={`absolute right-5 top-5 h-5 w-5 rounded-full border-2 ${
+                            selected ? 'border-[var(--brand)] bg-[var(--brand)] ring-4 ring-inset ring-[var(--card)]' : 'border-[var(--line)]'
+                          }`}
+                        />
+                        <div className="pr-7 font-bold">{plan.name}</div>
+                        <div className="mt-2 flex items-baseline gap-2">
+                          <span className="font-display text-3xl font-extrabold">{money(plan.priceBdt)}</span>
+                          {pct > 0 && (
+                            <span className="text-sm text-[var(--muted)] line-through">{money(plan.originalPriceBdt as number)}</span>
+                          )}
+                        </div>
+                        <div className="mt-1 text-sm text-[var(--muted)]">{plan.tagline || plan.billingPeriod}</div>
+                        {(pct > 0 || plan.badgeText) && (
+                          <span className="mt-3 inline-block rounded-full bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-bold text-[var(--ok)]">
+                            {pct > 0 ? `${t.save} ${num(pct)}%` : plan.badgeText}
+                          </span>
+                        )}
                       </button>
-                    )}
-                  </div>
+                    );
+                  })}
                 </div>
+              )}
 
-                <div className="rounded-2xl border border-white/10 bg-black/25 p-4">
-                  <div className="mb-3 text-xs font-bold uppercase tracking-wider text-gray-300">
-                    Exact {paymentMethod} Steps
-                  </div>
-                  <ol className="space-y-2.5 text-xs text-gray-200">
-                    <li className="flex gap-2.5">
-                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${isBkash ? 'bg-[#E2136E]' : 'bg-[#EC1D24]'}`}>1</span>
-                      <span>Open your <strong>{paymentMethod} App</strong> or dial <strong className="font-mono">{ussdCode}</strong>.</span>
-                    </li>
-                    <li className="flex gap-2.5">
-                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${isBkash ? 'bg-[#E2136E]' : 'bg-[#EC1D24]'}`}>2</span>
-                      <span>Tap <strong>{actionVerb}</strong> and enter <strong className="font-mono">{activeNumber || 'the Prep404 number'}</strong>.</span>
-                    </li>
-                    <li className="flex gap-2.5">
-                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${isBkash ? 'bg-[#E2136E]' : 'bg-[#EC1D24]'}`}>3</span>
-                      <span>
-                        Enter exact amount <strong>৳{selectedPlan?.priceBdt ?? 0}</strong>
-                        {isMerchantPayment ? ' (Reference: Prep404)' : ''}, then confirm with your PIN.
-                      </span>
-                    </li>
-                    <li className="flex gap-2.5">
-                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white ${isBkash ? 'bg-[#E2136E]' : 'bg-[#EC1D24]'}`}>4</span>
-                      <span>Copy the <strong>Transaction ID (TrxID)</strong> from the confirmation screen/SMS and submit it on the right.</span>
-                    </li>
-                  </ol>
-                  {accounts.instructions && (
-                    <p className="mt-3 whitespace-pre-wrap border-t border-white/10 pt-3 text-[11px] leading-relaxed text-gray-400">
-                      {accounts.instructions}
+              {/* Account */}
+              <section className={`${card} p-6 sm:p-7`}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-xl font-bold">{t.account}</h2>
+                    <p className="mt-1 text-sm text-[var(--muted)]">
+                      {accessToken
+                        ? `${t.signedInAs} ${userEmail || '—'} · ${t.currentPlan}: ${subscription?.planName || 'Free'}`
+                        : t.accountHint}
                     </p>
+                  </div>
+                  {accessToken && (
+                    <button type="button" onClick={handleSignOut} className="rounded-full border border-[var(--line)] px-4 py-2 text-sm">
+                      {t.switchAccount}
+                    </button>
                   )}
                 </div>
-              </div>
-
-              <form onSubmit={handleCheckoutSubmit} className="flex flex-col justify-between space-y-4 rounded-2xl border border-white/10 bg-black/35 p-5">
-                <div className="space-y-4">
-                  <div className="text-sm font-bold text-white">
-                    Verify Your {paymentMethod} Payment
+                {!accessToken && (
+                  <div className="mt-5 grid gap-5 md:grid-cols-2">
+                    <form onSubmit={handlePasswordSignIn} className="space-y-3">
+                      <label className="block">
+                        <span className="sr-only">{t.email}</span>
+                        <input type="email" required autoComplete="email" value={emailInput} onChange={(e) => setEmailInput(e.target.value)} placeholder={t.email} className={input} />
+                      </label>
+                      <label className="block">
+                        <span className="sr-only">{t.password}</span>
+                        <input type="password" required autoComplete="current-password" value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} placeholder={t.password} className={input} />
+                      </label>
+                      <button type="submit" disabled={authBusy} className="h-12 w-full rounded-xl bg-[var(--plum-deep)] font-bold text-white disabled:opacity-50">
+                        {authBusy ? t.signingIn : t.signIn}
+                      </button>
+                    </form>
+                    <div className="flex items-center rounded-2xl bg-[var(--soft)] p-4">
+                      <button type="button" onClick={handleGoogleSignIn} className="h-12 w-full rounded-xl border border-[var(--line)] bg-white font-bold text-gray-900">
+                        {t.google}
+                      </button>
+                    </div>
                   </div>
+                )}
+              </section>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-300">
-                      Your {paymentMethod} Account Number
-                    </label>
-                    <input
-                      type="tel"
-                      required
-                      value={payerAccount}
-                      onChange={(e) => setPayerAccount(e.target.value)}
-                      placeholder="01XXXXXXXXX"
-                      className="mt-1.5 h-12 w-full rounded-xl border border-white/15 bg-[#0B0F19] px-4 font-mono text-sm text-white outline-none focus:border-white/40"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-300">
-                      {paymentMethod} Transaction ID (TrxID) {checkoutMode === 'sandbox' ? '(Optional in Sandbox)' : ''}
-                    </label>
-                    <input
-                      type="text"
-                      required={checkoutMode !== 'sandbox'}
-                      value={providerTrxId}
-                      onChange={(e) => setProviderTrxId(e.target.value)}
-                      placeholder={isBkash ? 'e.g. BL94X7K2PQ' : 'e.g. 73A9K2M1'}
-                      className="mt-1.5 h-12 w-full rounded-xl border border-white/15 bg-[#0B0F19] px-4 font-mono text-sm uppercase tracking-wider text-white outline-none focus:border-white/40"
-                    />
-                  </div>
+              {/* Payment */}
+              <section className={`${card} p-6 sm:p-7`}>
+                <h2 className="font-display text-xl font-bold">{t.howPay}</h2>
+                <div role="tablist" className="mt-5 grid grid-cols-2 gap-1 rounded-2xl bg-[var(--soft)] p-1.5">
+                  {(
+                    [
+                      ['online', t.payOnline, t.payOnlineSub],
+                      ['manual', t.sendMoney, t.sendMoneySub],
+                    ] as const
+                  ).map(([key, title, sub]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === key}
+                      onClick={() => setTab(key)}
+                      className={`rounded-xl px-4 py-3 text-left transition ${tab === key ? 'bg-[var(--card)] shadow-sm' : 'text-[var(--muted)]'}`}
+                    >
+                      <div className="font-bold">{title}</div>
+                      <div className="text-xs opacity-80">{sub}</div>
+                    </button>
+                  ))}
                 </div>
 
-                <div className="space-y-2 pt-2">
-                  <button
-                    type="submit"
-                    disabled={!accessToken || !selectedPlan || submitting}
-                    className={`h-12 w-full rounded-xl text-sm font-extrabold text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      isBkash
-                        ? 'bg-[#E2136E] hover:bg-[#c81061] shadow-[#E2136E]/25'
-                        : 'bg-gradient-to-r from-[#EC1D24] to-[#F7941D] hover:opacity-95 shadow-[#F7941D]/25'
-                    }`}
-                  >
-                    {!accessToken
-                      ? 'Sign In Above to Submit'
+                {tab === 'online' ? (
+                  <div className="mt-5 space-y-5" role="tabpanel">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      {[
+                        ['B', 'bKash', '#E2136E'],
+                        ['N', 'Nagad', '#EC1D24'],
+                        ['R', 'Rocket', '#8C3494'],
+                        ['C', 'Visa / Master', '#4F8CFF'],
+                      ].map(([k, n, c]) => (
+                        <div key={n} className="flex flex-col items-center gap-2 rounded-2xl border border-[var(--line)] p-4">
+                          <span className="decor flex h-10 w-10 items-center justify-center rounded-xl font-bold text-white" style={{ background: c }}>
+                            {k}
+                          </span>
+                          <span className="text-sm font-bold">{n}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{onlineAvailable ? t.onlineNote : t.onlineOff}</p>
+                    {onlineAvailable && (
+                      <label className="block">
+                        <span className={label}>{t.mobileForReceipt}</span>
+                        <input type="tel" inputMode="tel" autoComplete="tel" value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
+                      </label>
+                    )}
+                  </div>
+                ) : (
+                  <form id="manual-form" onSubmit={handleCheckoutSubmit} className="mt-5 space-y-6" role="tabpanel">
+                    <div className="inline-flex rounded-full bg-[var(--soft)] p-1">
+                      {(['bKash', 'Nagad'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          aria-pressed={paymentMethod === m}
+                          onClick={() => setPaymentMethod(m)}
+                          className={`rounded-full px-5 py-2 text-sm font-bold transition ${paymentMethod === m ? 'text-white' : 'text-[var(--muted)]'}`}
+                          style={paymentMethod === m ? { background: m === 'bKash' ? '#E2136E' : '#EC1D24' } : undefined}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid gap-6 md:grid-cols-[1fr_260px]">
+                      <ol className="space-y-4">
+                        {[
+                          fmt(isMerchant ? t.sendStep1Merchant : t.sendStep1, { m: paymentMethod, u: ussdCode }),
+                          fmt(t.sendStep2, { a: num(selectedPlan?.priceBdt ?? 0), n: activeNumber || '—' }),
+                          t.sendStep3,
+                          t.sendStep4,
+                        ].map((s, i) => (
+                          <li key={i} className="flex items-start gap-3">
+                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--plum)] text-sm font-bold text-white">
+                              {num(i + 1)}
+                            </span>
+                            <span className="pt-0.5">{s}</span>
+                          </li>
+                        ))}
+                      </ol>
+                      <div
+                        className="rounded-3xl border p-5 text-center"
+                        style={{
+                          background: isBkash ? '#fdeef5' : '#fff0ec',
+                          borderColor: isBkash ? '#f5b5d1' : '#f8c2b5',
+                          color: '#1c1020',
+                        }}
+                      >
+                        <div className="text-sm font-bold" style={{ color: isBkash ? '#E2136E' : '#EC1D24' }}>
+                          {paymentMethod} {isMerchant ? t.merchant : t.personal}
+                        </div>
+                        <div className="font-display mt-2 text-2xl font-extrabold tracking-wide">{activeNumber || t.notConfigured}</div>
+                        {activeNumber && (
+                          <button
+                            type="button"
+                            onClick={() => void copyText(activeNumber, paymentMethod)}
+                            className="mt-3 rounded-xl border border-black/10 bg-white px-4 py-2 text-sm font-bold"
+                          >
+                            {copiedLabel === paymentMethod ? t.copied : t.copy}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <label className="block">
+                        <span className={label}>{t.senderNumber}</span>
+                        <input type="tel" inputMode="tel" required value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
+                      </label>
+                      <label className="block">
+                        <span className={label}>{t.trxid}</span>
+                        <input
+                          type="text"
+                          required
+                          value={providerTrxId}
+                          onChange={(e) => setProviderTrxId(e.target.value)}
+                          placeholder={isBkash ? 'BL94X7K2PQ' : '73A9K2M1'}
+                          aria-describedby="trx-hint"
+                          className={`${input} font-mono uppercase tracking-wider ${trxLooksRight ? 'border-[var(--ok)]' : ''}`}
+                        />
+                        {trxClean && (
+                          <span id="trx-hint" className={`mt-1.5 block text-xs ${trxLooksRight ? 'text-[var(--ok)]' : 'text-[var(--muted)]'}`}>
+                            {trxLooksRight ? `✓ ${fmt(t.looksRight, { n: num(trxClean.length) })}` : t.tooShort}
+                          </span>
+                        )}
+                      </label>
+                    </div>
+                    <p className="text-xs text-[var(--muted)]">{t.never}</p>
+                  </form>
+                )}
+              </section>
+
+              {accessToken && transactions.length > 0 && (
+                <section className={`${card} p-6 sm:p-7`}>
+                  <h2 className="font-display text-xl font-bold">{t.history}</h2>
+                  <ul className="mt-4 divide-y divide-[var(--line)]">
+                    {transactions.map((tx) => (
+                      <li key={tx.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                        <div>
+                          <div className="font-mono font-bold">
+                            {tx.invoiceNumber} · {tx.planName} · {money(tx.amountBdt)}
+                          </div>
+                          <div className="text-[var(--muted)]">
+                            {tx.paymentMethod} · {tx.providerTrxId || '—'}
+                          </div>
+                        </div>
+                        <span
+                          className="rounded-full px-3 py-1 text-xs font-bold capitalize"
+                          style={{
+                            background: tx.status === 'verified' ? 'var(--ok-soft)' : tx.status === 'pending' ? 'var(--warn-soft)' : 'var(--bad-soft)',
+                            color: tx.status === 'verified' ? 'var(--ok)' : tx.status === 'pending' ? 'var(--brand)' : 'var(--bad)',
+                          }}
+                        >
+                          {tx.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
+
+            {/* Summary */}
+            <aside className="space-y-4 lg:sticky lg:top-24 lg:self-start">
+              <section className={`${card} p-6 shadow-xl shadow-[var(--plum)]/5`}>
+                <h2 className="font-display text-xl font-bold">{t.orderSummary}</h2>
+                <div className="mt-4 flex items-center gap-3">
+                  <span className="decor flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--brand)] font-display text-lg font-extrabold text-white">4</span>
+                  <div>
+                    <div className="font-bold">{selectedPlan?.name ?? '—'}</div>
+                    <div className="text-sm text-[var(--muted)]">{selectedPlan?.billingPeriod}</div>
+                  </div>
+                </div>
+                <dl className="mt-5 space-y-2.5 border-b border-[var(--line)] pb-4 text-sm">
+                  <div className="flex justify-between">
+                    <dt className="text-[var(--muted)]">{t.planPrice}</dt>
+                    <dd>{money(selectedPlan?.originalPriceBdt && discount ? selectedPlan.originalPriceBdt : selectedPlan?.priceBdt ?? 0)}</dd>
+                  </div>
+                  {discount > 0 && (
+                    <div className="flex justify-between">
+                      <dt className="text-[var(--muted)]">
+                        {t.discount} ({num(savePct)}%)
+                      </dt>
+                      <dd className="text-[var(--ok)]">− {money(discount)}</dd>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <dt className="text-[var(--muted)]">{t.gatewayFee}</dt>
+                    <dd>{money(0)}</dd>
+                  </div>
+                </dl>
+                <div className="mt-4 flex items-baseline justify-between">
+                  <span className="font-bold">{t.total}</span>
+                  <span className="font-display text-4xl font-extrabold">{money(selectedPlan?.priceBdt ?? 0)}</span>
+                </div>
+                <button
+                  type={tab === 'manual' ? 'submit' : 'button'}
+                  form={tab === 'manual' ? 'manual-form' : undefined}
+                  onClick={tab === 'online' ? primaryAction : undefined}
+                  disabled={!accessToken || !selectedPlan || submitting || gatewayBusy || (tab === 'online' && !onlineAvailable)}
+                  className="mt-5 h-14 w-full rounded-2xl bg-[var(--brand)] font-bold text-white shadow-lg shadow-[var(--brand)]/25 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {!accessToken
+                    ? t.signInFirst
+                    : tab === 'online'
+                      ? gatewayBusy
+                        ? t.opening
+                        : fmt(t.payWith, { a: num(selectedPlan?.priceBdt ?? 0) })
                       : submitting
-                        ? 'Submitting TrxID…'
-                        : `Confirm ${paymentMethod} Payment (৳${selectedPlan?.priceBdt || 0})`}
-                  </button>
-                  <p className="text-center text-[11px] text-gray-400">
-                    Never share your {paymentMethod} PIN or OTP with anyone.
-                  </p>
-                </div>
-              </form>
-            </div>
-          </div>
-        </section>
+                        ? t.submitting
+                        : fmt(t.submitTrx, { a: num(selectedPlan?.priceBdt ?? 0), m: paymentMethod })}
+                </button>
+                <p className="mt-3 text-center text-xs text-[var(--muted)]">{t.agree}</p>
+              </section>
 
-        {/* Transaction History */}
-        {accessToken && transactions.length > 0 && (
-          <section className="rounded-2xl border border-gray-800 bg-gray-900/60 p-6">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">Your Recent Submissions</h2>
-            <div className="mt-4 divide-y divide-gray-800">
-              {transactions.map((tx) => (
-                <div key={tx.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
-                  <div>
-                    <div className="font-mono font-bold text-white">
-                      {tx.invoiceNumber} · {tx.planName} (৳{tx.amountBdt})
-                    </div>
-                    <div className="mt-0.5 text-gray-400">
-                      {tx.paymentMethod} · TrxID: <span className="font-mono text-gray-200">{tx.providerTrxId || '—'}</span>
-                    </div>
-                  </div>
-                  <span
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-bold uppercase ${
-                      tx.status === 'verified'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : tx.status === 'pending'
-                          ? 'bg-amber-500/20 text-amber-300'
-                          : 'bg-rose-500/20 text-rose-300'
-                    }`}
-                  >
-                    {tx.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
+              {selectedPlan && selectedPlan.features.length > 0 && (
+                <section className={`${card} p-6`}>
+                  <h2 className="font-bold">{t.unlock}</h2>
+                  <ul className="mt-3 space-y-2 text-sm">
+                    {selectedPlan.features.map((f) => (
+                      <li key={f} className="flex gap-2">
+                        <span className="text-[var(--ok)]" aria-hidden>
+                          ✓
+                        </span>
+                        {f}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+              <a href={`${WEB_URL}/access-pass`} className="block rounded-2xl bg-[var(--ok-soft)] p-4 text-sm font-medium text-[var(--ok)]">
+                {t.moneyTight}
+              </a>
+            </aside>
+          </div>
         )}
       </main>
+
+      <AccessBar prefs={prefs} setPrefs={setPrefs} t={t} />
     </div>
   );
 }

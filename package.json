@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "next": "16.4.2",
+    "next": "16.5.1",
+    "posthog-js": "^1.458.9",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
