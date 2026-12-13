@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { identify, track } from './components/analytics';
 import { AccessBar, useAccessPrefs } from './access-bar';
 import { bnDigits, dict, fmt } from './i18n';
 import { loadPlans, loadMine, startOnline, submitManual, type Plan, type ManualAccounts, type Transaction, type Subscription } from './api';
@@ -89,6 +90,11 @@ export default function StandalonePayPage() {
     [paidPlans, selectedSlug],
   );
 
+  const viewedPlan = specialPlan ?? selectedPlan?.slug ?? null;
+  useEffect(() => {
+    if (viewedPlan) track('checkout_viewed', { plan: viewedPlan });
+  }, [viewedPlan]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -101,6 +107,7 @@ export default function StandalonePayPage() {
     const v2Payment = params.get('paymentId');
     if (paymentParam) {
       setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || (v2Payment ? `INV-${v2Payment.slice(0, 8).toUpperCase()}` : '') });
+      track('payment_result', { status: paymentParam });
       params.delete('payment');
       params.delete('status');
       params.delete('paymentId');
@@ -175,6 +182,7 @@ export default function StandalonePayPage() {
         if (uRes.ok) {
           const uData = await uRes.json();
           if (uData?.email) setUserEmail(uData.email);
+          if (uData?.id) identify(uData.id);
         }
       }
 
@@ -254,12 +262,14 @@ export default function StandalonePayPage() {
     if (!accessToken || !selectedPlan) return;
     setError(null);
     setGatewayResult(null);
+    track('payment_started', { method: 'gateway' });
     const phone = normalizeBdPhone(payerAccount);
     setGatewayBusy(true);
     try {
       const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
       window.location.assign(safeHttpsRedirect(gatewayUrl));
     } catch (err: any) {
+      track('payment_result', { status: 'failed' });
       setError(err?.message || 'Could not start online payment.');
       setGatewayBusy(false);
     }
@@ -283,12 +293,15 @@ export default function StandalonePayPage() {
     }
 
     setSubmitting(true);
+    track('payment_started', { method: paymentMethod.toLowerCase() });
     try {
       const r = await submitManual(accessToken, selectedPlan.slug, paymentMethod === 'bKash' ? 'bkash' : 'nagad', normalizedPhone, trx);
       setProviderTrxId('');
+      track('payment_result', { status: r.pending ? 'pending' : 'success' });
       setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: r.amountBdt, pending: r.pending });
       await loadAccountAndBilling(accessToken);
     } catch (err: any) {
+      track('payment_result', { status: 'failed' });
       setError(err?.message || 'Submission failed.');
     } finally {
       setSubmitting(false);

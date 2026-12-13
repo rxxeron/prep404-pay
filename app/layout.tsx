@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { DM_Sans, Hind_Siliguri, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
+import ConsentBanner from "./components/ConsentBanner";
 
 const display = Plus_Jakarta_Sans({ subsets: ["latin"], weight: ["700", "800"], variable: "--font-display" });
 const body = DM_Sans({ subsets: ["latin"], weight: ["400", "500", "700"], variable: "--font-body" });
@@ -19,7 +20,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`${display.variable} ${body.variable} ${bangla.variable}`}>
-      <body className="min-h-screen antialiased">{children}</body>
+      <body className="min-h-screen antialiased">{children}
+        <ConsentBanner />
+      </body>
     </html>
   );
 }
