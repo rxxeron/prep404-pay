@@ -11,6 +11,20 @@ const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const TOKEN_STORAGE_KEY = 'prep404_web_pay_token';
 const APP_RETURN_URI = 'com.rxxxeron.prep404://billing-return';
 
+const SUPABASE_HOST = (() => {
+  try {
+    return SUPABASE_URL ? new URL(SUPABASE_URL).hostname : '';
+  } catch {
+    return '';
+  }
+})();
+
+function safeHttpsRedirect(raw: string): string {
+  const target = new URL(raw);
+  if (target.protocol !== 'https:') throw new Error('Unsafe redirect protocol');
+  return target.toString();
+}
+
 function normalizeBdPhone(raw: string): string {
   const digits = raw.replace(/\D/g, '');
   if (digits.startsWith('8801') && digits.length === 13) return `0${digits.slice(2)}`;
@@ -204,12 +218,17 @@ export default function StandalonePayPage() {
   };
 
   const handleGoogleSignIn = () => {
-    if (!SUPABASE_URL) {
+    if (!SUPABASE_URL || !SUPABASE_HOST) {
       setError('Supabase web sign-in is not configured for this checkout portal.');
       return;
     }
-    const redirectTo = window.location.origin + window.location.pathname + window.location.search;
-    window.location.href = `${SUPABASE_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(redirectTo)}`;
+    const redirectUrl = new URL(window.location.pathname, window.location.origin);
+    const plan = new URLSearchParams(window.location.search).get('plan');
+    if (plan) redirectUrl.searchParams.set('plan', plan);
+    const authUrl = new URL('/auth/v1/authorize', SUPABASE_URL);
+    authUrl.searchParams.set('provider', 'google');
+    authUrl.searchParams.set('redirect_to', redirectUrl.toString());
+    window.location.assign(safeHttpsRedirect(authUrl.toString()));
   };
 
   const handleSignOut = () => {
@@ -239,7 +258,7 @@ export default function StandalonePayPage() {
     setGatewayBusy(true);
     try {
       const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
-      window.location.assign(gatewayUrl);
+      window.location.assign(safeHttpsRedirect(gatewayUrl));
     } catch (err: any) {
       setError(err?.message || 'Could not start online payment.');
       setGatewayBusy(false);
