@@ -15,12 +15,14 @@ interface Prefs {
 
 export function useAccessPrefs() {
   const [prefs, setPrefs] = useState<Prefs>({ lang: 'en', scale: 1, dark: false, lowData: false });
+  const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
     try {
       const saved = localStorage.getItem(PREFS_KEY);
       if (saved) {
         setPrefs((p) => ({ ...p, ...JSON.parse(saved) }));
+        setHydrated(true);
         return;
       }
     } catch {
@@ -29,6 +31,7 @@ export function useAccessPrefs() {
     const dark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
     const lang: Lang = navigator.language?.toLowerCase().startsWith('bn') ? 'bn' : 'en';
     setPrefs((p) => ({ ...p, dark, lang }));
+    setHydrated(true);
   }, []);
 
   useEffect(() => {
@@ -37,12 +40,13 @@ export function useAccessPrefs() {
     root.dataset.lowdata = String(prefs.lowData);
     root.style.setProperty('--text-scale', String(prefs.scale));
     root.lang = prefs.lang;
+    if (!hydrated) return;
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {
       // ignore
     }
-  }, [prefs]);
+  }, [prefs, hydrated]);
 
   return [prefs, setPrefs] as const;
 }

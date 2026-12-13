@@ -108,6 +108,8 @@ export default function StandalonePayPage() {
     if (paymentParam) {
       setGatewayResult({ status: paymentParam, invoice: params.get('invoice') || (v2Payment ? `INV-${v2Payment.slice(0, 8).toUpperCase()}` : '') });
       track('payment_result', { status: paymentParam });
+    }
+    if (['payment', 'status', 'paymentId', 'invoice'].some((k) => params.has(k))) {
       params.delete('payment');
       params.delete('status');
       params.delete('paymentId');
@@ -310,6 +312,8 @@ export default function StandalonePayPage() {
 
   const isBkash = paymentMethod === 'bKash';
   const activeNumber = isBkash ? accounts.bkashNumber : accounts.nagadNumber;
+  const activeAccountType = isBkash ? accounts.bkashAccountType : accounts.nagadAccountType;
+  const isMerchant = /\bmerchant\b/i.test(activeAccountType);
   const ussdCode = isBkash ? '*247#' : '*167#';
   const onlineAvailable = checkoutMode === 'live_gateway';
   const trxClean = providerTrxId.trim();
@@ -683,7 +687,7 @@ export default function StandalonePayPage() {
                     <div className="grid gap-6 md:grid-cols-[1fr_260px]">
                       <ol className="space-y-4">
                         {[
-                          fmt(t.sendStep1, { m: paymentMethod, u: ussdCode }),
+                          fmt(isMerchant ? t.sendStep1Merchant : t.sendStep1, { m: paymentMethod, u: ussdCode }),
                           fmt(t.sendStep2, { a: num(selectedPlan?.priceBdt ?? 0), n: activeNumber || '—' }),
                           t.sendStep3,
                           t.sendStep4,
@@ -705,7 +709,7 @@ export default function StandalonePayPage() {
                         }}
                       >
                         <div className="text-sm font-bold" style={{ color: isBkash ? '#E2136E' : '#EC1D24' }}>
-                          {paymentMethod} {t.personal}
+                          {paymentMethod} {isMerchant ? t.merchant : t.personal}
                         </div>
                         <div className="font-display mt-2 text-2xl font-extrabold tracking-wide">{activeNumber || t.notConfigured}</div>
                         {activeNumber && (

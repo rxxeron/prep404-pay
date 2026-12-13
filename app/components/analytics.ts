@@ -50,6 +50,19 @@ export function enableGa(enabled = true) {
   gaWanted = enabled;
 }
 
+const SENSITIVE_PARAMS = ["paymentId", "invoice", "token", "access_token", "trxId", "trxid"];
+
+function scrubUrl(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    const u = new URL(raw);
+    for (const p of SENSITIVE_PARAMS) u.searchParams.delete(p);
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
 function clean(props: Props) {
   const out: Props = {};
   for (const [k, v] of Object.entries(props)) if (!BLOCKED.has(k.toLowerCase())) out[k] = v;
@@ -100,6 +113,13 @@ export async function boot() {
         mask_all_text: true,
         mask_all_element_attributes: true,
         session_recording: { maskAllInputs: true },
+        before_send: (ev) => {
+          if (!ev) return ev;
+          for (const key of ["$current_url", "$referrer", "$initial_current_url", "$initial_referrer"]) {
+            if (ev.properties?.[key]) ev.properties[key] = scrubUrl(ev.properties[key]);
+          }
+          return ev;
+        },
       });
       posthog.opt_in_capturing();
       ph = posthog;
