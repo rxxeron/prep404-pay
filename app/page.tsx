@@ -207,6 +207,7 @@ export default function StandalonePayPage() {
   }, [refreshCohorts]);
 
   const loadAccountAndBilling = useCallback(async (token: string) => {
+    if (accessTokenRef.current !== token) return;
     const seq = ++accountSeqRef.current;
     try {
       if (SUPABASE_URL && SUPABASE_ANON_KEY) {
