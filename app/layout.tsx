@@ -10,6 +10,7 @@ const bangla = Hind_Siliguri({ subsets: ["bengali"], weight: ["400", "600"], var
 export const metadata: Metadata = {
   title: "Prep404 Pay • Secure checkout",
   description: "Upgrade your Prep404 plan with bKash, Nagad, Rocket or card.",
+  icons: { icon: "/favicon.ico" },
   robots: { index: false, follow: false, nocache: true },
 };
 
