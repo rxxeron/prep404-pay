@@ -464,10 +464,11 @@ export default function StandalonePayPage() {
       <header className="sticky top-0 z-40 border-b border-[var(--line)] bg-[var(--card)]/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4">
           <a href={WEB_URL} className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--brand)] font-display text-lg font-extrabold text-white">
-              4
-            </span>
-            <span className="font-display text-xl font-extrabold">Prep404</span>
+            <img
+              src={prefs.dark ? '/prep404_horizontal_light_text_sm.png' : '/prep404_horizontal_transparent_sm.png'}
+              alt="Prep404"
+              className="h-9 w-auto object-contain"
+            />
             <span className="hidden items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-bold text-[var(--ok)] sm:inline-flex">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
               {t.secure}
@@ -786,7 +787,9 @@ export default function StandalonePayPage() {
               <section className={`${card} p-6 shadow-xl shadow-[var(--plum)]/5`}>
                 <h2 className="font-display text-xl font-bold">{t.orderSummary}</h2>
                 <div className="mt-4 flex items-center gap-3">
-                  <span className="decor flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--brand)] font-display text-lg font-extrabold text-white">4</span>
+                  <span className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-[var(--line)] bg-[#FFF2DF]">
+                    <img src="/prep404_square_logo_cream_sm.png" alt="Prep404 Logo" className="h-full w-full object-contain" />
+                  </span>
                   <div>
                     <div className="font-bold">{selectedPlan?.name ?? '—'}</div>
                     <div className="text-sm text-[var(--muted)]">{selectedPlan?.billingPeriod}</div>
