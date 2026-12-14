@@ -65,6 +65,8 @@ export default function StandalonePayPage() {
   const [loadingPlans, setLoadingPlans] = useState<boolean>(true);
 
   const [accessToken, setAccessToken] = useState<string | null>(null);
+  const accessTokenRef = React.useRef<string | null>(null);
+  accessTokenRef.current = accessToken;
   const [userEmail, setUserEmail] = useState<string>('');
   const [emailInput, setEmailInput] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState<string>('');
@@ -73,6 +75,7 @@ export default function StandalonePayPage() {
   const [subscription, setSubscription] = useState<Subscription | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [cohorts, setCohorts] = useState<PublicCohort[]>([]);
+  const [cohortsError, setCohortsError] = useState<string | null>(null);
   const [activeCohortCodes, setActiveCohortCodes] = useState<string[]>([]);
   const [cohortBusyCode, setCohortBusyCode] = useState<string | null>(null);
   const [cohortNotice, setCohortNotice] = useState<string | null>(null);
@@ -156,15 +159,23 @@ export default function StandalonePayPage() {
     if (saved) setAccessToken(saved);
   }, []);
 
+  const refreshCohorts = useCallback(async () => {
+    setCohortsError(null);
+    try {
+      setCohorts(await loadCohorts());
+    } catch (err: any) {
+      setCohortsError(err?.message || 'Could not load cohorts right now.');
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     (async () => {
       setLoadingPlans(true);
       try {
-        const [data, cohortList] = await Promise.all([loadPlans(), loadCohorts()]);
+        const data = await loadPlans();
         if (!active) return;
         setPlans(data.plans);
-        setCohorts(cohortList);
         const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
         if (paid.length > 0) {
           setSelectedSlug((cur) => {
@@ -182,10 +193,11 @@ export default function StandalonePayPage() {
         if (active) setLoadingPlans(false);
       }
     })();
+    void refreshCohorts();
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshCohorts]);
 
   const loadAccountAndBilling = useCallback(async (token: string) => {
     try {
@@ -193,6 +205,7 @@ export default function StandalonePayPage() {
         const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
           headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
         });
+        if (accessTokenRef.current !== token) return;
         if (uRes.status === 401) {
           sessionStorage.removeItem(TOKEN_STORAGE_KEY);
           setAccessToken(null);
@@ -200,12 +213,14 @@ export default function StandalonePayPage() {
         }
         if (uRes.ok) {
           const uData = await uRes.json();
+          if (accessTokenRef.current !== token) return;
           if (uData?.email) setUserEmail(uData.email);
           if (uData?.id) identify(uData.id);
         }
       }
 
       const mine = await loadMine(token, plansRef.current);
+      if (accessTokenRef.current !== token) return;
       setSubscription(mine.subscription);
       setTransactions(mine.transactions);
       setActiveCohortCodes(mine.activeCohortCodes);
@@ -269,20 +284,25 @@ export default function StandalonePayPage() {
     };
 
   const handleJoinCohort = async (cohortCode: string) => {
-    if (!accessToken) {
+    const token = accessTokenRef.current;
+    if (!token) {
       setError('Sign in first to enroll in a cohort.');
       return;
     }
+    if (cohortBusyCode !== null) return;
     setError(null);
     setCohortNotice(null);
     setCohortBusyCode(cohortCode);
     try {
-      await registerForCohort(accessToken, cohortCode);
+      await registerForCohort(token, cohortCode);
+      if (accessTokenRef.current !== token) return;
       setCohortNotice(`Joined cohort ${cohortCode}! Your benefits are now active.`);
-      await loadAccountAndBilling(accessToken);
-      setCohorts(await loadCohorts());
+      await loadAccountAndBilling(token);
+      await refreshCohorts();
     } catch (err: any) {
-      setError(err?.message || 'Unable to enroll in this cohort.');
+      if (accessTokenRef.current === token) {
+        setError(err?.message || 'Unable to enroll in this cohort.');
+      }
     } finally {
       setCohortBusyCode(null);
     }
@@ -609,11 +629,15 @@ export default function StandalonePayPage() {
                         <div className="mt-1 text-sm text-[var(--muted)]">{plan.tagline || plan.billingPeriod}</div>
                         {plan.registrationStatus && plan.registrationStatus !== 'always_open' && (
                           <div className="mt-1 text-xs font-semibold text-[var(--brand)]">
-                            {plan.registrationStatus === 'open' && plan.registrationClosesAt
-                              ? `Deadline ${new Date(plan.registrationClosesAt).toLocaleDateString()}`
-                              : plan.registrationStatus === 'upcoming' && plan.registrationOpensAt
-                                ? `Opens ${new Date(plan.registrationOpensAt).toLocaleDateString()}`
-                                : 'Registration closed'}
+                            {plan.registrationStatus === 'closed'
+                              ? 'Registration closed'
+                              : plan.registrationStatus === 'upcoming'
+                                ? plan.registrationOpensAt
+                                  ? `Opens ${new Date(plan.registrationOpensAt).toLocaleDateString()}`
+                                  : 'Opening soon'
+                                : plan.registrationClosesAt
+                                  ? `Deadline ${new Date(plan.registrationClosesAt).toLocaleDateString()}`
+                                  : 'Registration open'}
                           </div>
                         )}
                         {(pct > 0 || plan.badgeText) && (
@@ -627,7 +651,7 @@ export default function StandalonePayPage() {
                 </div>
               )}
 
-              {cohorts.length > 0 && (
+              {(cohorts.length > 0 || cohortsError) && (
                 <section className={`${card} p-6 sm:p-7`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -636,14 +660,28 @@ export default function StandalonePayPage() {
                         Register during an open window or unlock included cohort benefits via your plan.
                       </p>
                     </div>
+                    {cohortsError && (
+                      <button
+                        type="button"
+                        onClick={() => void refreshCohorts()}
+                        className="rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-bold"
+                      >
+                        Retry
+                      </button>
+                    )}
                   </div>
+                  {cohortsError && (
+                    <div role="alert" className="mt-3 rounded-xl bg-[var(--bad-soft)] p-3 text-xs font-medium text-[var(--bad)]">
+                      {cohortsError}
+                    </div>
+                  )}
                   {cohortNotice && (
                     <div className="mt-3 rounded-xl bg-[var(--ok-soft)] p-3 text-xs font-bold text-[var(--ok)]">{cohortNotice}</div>
                   )}
                   <div className="mt-4 grid gap-3 sm:grid-cols-2">
                     {cohorts.map((c) => {
                       const enrolled = activeCohortCodes.includes(c.code);
-                      const isOpen = c.registrationStatus === 'open';
+                      const isOpen = c.registrationStatus === 'open' || c.registrationStatus === 'always_open';
                       return (
                         <div key={c.code} className="flex flex-col justify-between rounded-2xl border border-[var(--line)] bg-[var(--soft)] p-4">
                           <div>
@@ -676,7 +714,7 @@ export default function StandalonePayPage() {
                             ) : isOpen && c.allowFreeSelfEnroll ? (
                               <button
                                 type="button"
-                                disabled={cohortBusyCode === c.code}
+                                disabled={cohortBusyCode !== null}
                                 onClick={() => void handleJoinCohort(c.code)}
                                 className="rounded-xl bg-[var(--brand)] px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50"
                               >

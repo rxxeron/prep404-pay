@@ -71,32 +71,28 @@ export async function loadPlans() {
 }
 
 export async function loadCohorts(): Promise<PublicCohort[]> {
-  try {
-    const d = await call<{ cohorts: any[] }>('/api/v2/billing/cohorts');
-    return (d.cohorts ?? []).map((c) => ({
-      code: String(c.code),
-      name: String(c.name),
-      description: c.description ?? null,
-      batchCode: c.batch_code ?? null,
-      batchName: c.batch_name ?? null,
-      planCode: c.plan_code ?? null,
-      planName: c.plan_name ?? null,
-      effectiveFeatures: Array.isArray(c.effective_features)
-        ? c.effective_features.map((f: string) => FEATURE[f] ?? f.replace(/_/g, ' '))
-        : [],
-      registrationOpensAt: c.registration_opens_at,
-      registrationClosesAt: c.registration_closes_at,
-      startsAt: c.starts_at,
-      endsAt: c.ends_at,
-      maxSeats: c.max_seats === null || c.max_seats === undefined ? null : Number(c.max_seats),
-      seatsRemaining: c.seats_remaining === null || c.seats_remaining === undefined ? null : Number(c.seats_remaining),
-      registrationStatus: c.registration_status ?? 'open',
-      allowFreeSelfEnroll: Boolean(c.allow_free_self_enroll),
-      autoGrantOnPlan: Boolean(c.auto_grant_on_plan),
-    }));
-  } catch {
-    return [];
-  }
+  const d = await call<{ cohorts: any[] }>('/api/v2/billing/cohorts');
+  return (d.cohorts ?? []).map((c) => ({
+    code: String(c.code),
+    name: String(c.name),
+    description: c.description ?? null,
+    batchCode: c.batch_code ?? null,
+    batchName: c.batch_name ?? null,
+    planCode: c.plan_code ?? null,
+    planName: c.plan_name ?? null,
+    effectiveFeatures: Array.isArray(c.effective_features)
+      ? c.effective_features.map((f: string) => FEATURE[f] ?? f.replace(/_/g, ' '))
+      : [],
+    registrationOpensAt: c.registration_opens_at,
+    registrationClosesAt: c.registration_closes_at,
+    startsAt: c.starts_at,
+    endsAt: c.ends_at,
+    maxSeats: c.max_seats === null || c.max_seats === undefined ? null : Number(c.max_seats),
+    seatsRemaining: c.seats_remaining === null || c.seats_remaining === undefined ? null : Number(c.seats_remaining),
+    registrationStatus: c.registration_status ?? 'open',
+    allowFreeSelfEnroll: Boolean(c.allow_free_self_enroll),
+    autoGrantOnPlan: Boolean(c.auto_grant_on_plan),
+  }));
 }
 
 export async function registerForCohort(token: string, cohortCode: string) {
