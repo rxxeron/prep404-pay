@@ -2,18 +2,41 @@
 // v2 responses onto them so the UI didn't have to change.
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://api.prep404.app').replace(/\/+$/, '');
 
-export interface Plan { slug: string; tier: string; name: string; tagline: string; priceBdt: number; originalPriceBdt?: number | null;
-  billingPeriod: string; durationDays: number; badgeText?: string | null; features: string[] }
+export interface Plan {
+  slug: string; tier: string; name: string; tagline: string; priceBdt: number; originalPriceBdt?: number | null;
+  billingPeriod: string; durationDays: number; badgeText?: string | null; features: string[];
+  batchCode?: string | null; registrationOpensAt?: string | null; registrationClosesAt?: string | null;
+  registrationStatus?: 'always_open' | 'upcoming' | 'open' | 'closed'; benefitNotes?: string | null;
+}
+export interface PublicCohort {
+  code: string; name: string; description: string | null; batchCode: string | null; batchName: string | null;
+  planCode: string | null; planName: string | null; effectiveFeatures: string[];
+  registrationOpensAt: string; registrationClosesAt: string; startsAt: string; endsAt: string;
+  maxSeats: number | null; seatsRemaining: number | null;
+  registrationStatus: 'always_open' | 'upcoming' | 'open' | 'closed';
+  allowFreeSelfEnroll: boolean; autoGrantOnPlan: boolean;
+}
 export interface ManualAccounts { bkashNumber: string; bkashAccountType: string; nagadNumber: string; nagadAccountType: string; instructions: string }
 export interface Transaction { id: string; invoiceNumber: string; planSlug: string; planName: string; amountBdt: number; paymentMethod: string;
   payerAccount?: string; providerTrxId?: string; status: string; createdAt: string }
 export interface Subscription { planSlug: string; tier: string; planName: string; status: string; expiresAt?: string | null }
 
-type V2Plan = { code: string; name: string; price_paisa: number | string; period_days: number; features: string[] };
+type V2Plan = {
+  code: string; name: string; description?: string | null; batch_code?: string | null;
+  price_paisa: number | string; period_days: number; features: string[];
+  registration_opens_at?: string | null; registration_closes_at?: string | null;
+  registration_status?: 'always_open' | 'upcoming' | 'open' | 'closed'; benefit_notes?: string | null;
+};
 type V2Payment = { id: string; plan_code: string; provider: string; amount_paisa: number | string; status: string; created_at: string };
 
 const ACCOUNT_TYPE: Record<string, string> = { personal: 'Send Money (Personal)', merchant: 'Payment (Merchant)', agent: 'Cash Out (Agent)' };
-const FEATURE: Record<string, string> = { ai_tutor: 'Unlimited AI tutor', unlimited_mocks: 'Unlimited full mock exams', omr_packs: 'Printable OMR packs' };
+const FEATURE: Record<string, string> = {
+  ai_tutor: 'Unlimited AI tutor',
+  unlimited_mocks: 'Unlimited full mock exams',
+  omr_packs: 'Printable OMR packs',
+  live_exams: 'Live ranked exams',
+  mentor_access: 'Mentor inbox support',
+};
 const bdt = (paisa: number | string) => Math.round(Number(paisa) / 100);
 export const invoiceOf = (paymentId: string) => `INV-${paymentId.slice(0, 8).toUpperCase()}`;
 const period = (days: number) => (days >= 28 && days <= 31 ? 'Monthly' : days >= 150 ? 'Full season' : `${days} days`);
@@ -32,9 +55,14 @@ async function call<T>(path: string, token?: string, body?: unknown): Promise<T>
 export async function loadPlans() {
   const d = await call<{ plans: V2Plan[]; manualAccounts?: { bkashNumber: string; bkashAccountType: string; nagadNumber: string; nagadAccountType: string; instructions: string }; onlineAvailable?: boolean }>('/api/v2/billing/plans');
   const plans: Plan[] = d.plans.map((p) => ({
-    slug: p.code, tier: Number(p.price_paisa) === 0 ? 'free' : p.code, name: p.name, tagline: '', priceBdt: bdt(p.price_paisa), originalPriceBdt: null,
-    billingPeriod: period(p.period_days), durationDays: p.period_days, badgeText: null,
+    slug: p.code, tier: Number(p.price_paisa) === 0 ? 'free' : p.code, name: p.name, tagline: p.description || '', priceBdt: bdt(p.price_paisa), originalPriceBdt: null,
+    billingPeriod: period(p.period_days), durationDays: p.period_days, badgeText: p.batch_code || null,
     features: p.features.map((f) => FEATURE[f] ?? f.replace(/_/g, ' ')),
+    batchCode: p.batch_code ?? null,
+    registrationOpensAt: p.registration_opens_at ?? null,
+    registrationClosesAt: p.registration_closes_at ?? null,
+    registrationStatus: p.registration_status ?? 'always_open',
+    benefitNotes: p.benefit_notes ?? null,
   }));
   const a = d.manualAccounts;
   const accounts: ManualAccounts | null = a ? { bkashNumber: a.bkashNumber, nagadNumber: a.nagadNumber, instructions: a.instructions,
@@ -42,9 +70,46 @@ export async function loadPlans() {
   return { plans, accounts, checkoutMode: d.onlineAvailable ? 'live_gateway' : 'manual_trxid' };
 }
 
-/** The signed-in learner's current access and recent payments. */
+export async function loadCohorts(): Promise<PublicCohort[]> {
+  try {
+    const d = await call<{ cohorts: any[] }>('/api/v2/billing/cohorts');
+    return (d.cohorts ?? []).map((c) => ({
+      code: String(c.code),
+      name: String(c.name),
+      description: c.description ?? null,
+      batchCode: c.batch_code ?? null,
+      batchName: c.batch_name ?? null,
+      planCode: c.plan_code ?? null,
+      planName: c.plan_name ?? null,
+      effectiveFeatures: Array.isArray(c.effective_features)
+        ? c.effective_features.map((f: string) => FEATURE[f] ?? f.replace(/_/g, ' '))
+        : [],
+      registrationOpensAt: c.registration_opens_at,
+      registrationClosesAt: c.registration_closes_at,
+      startsAt: c.starts_at,
+      endsAt: c.ends_at,
+      maxSeats: c.max_seats === null || c.max_seats === undefined ? null : Number(c.max_seats),
+      seatsRemaining: c.seats_remaining === null || c.seats_remaining === undefined ? null : Number(c.seats_remaining),
+      registrationStatus: c.registration_status ?? 'open',
+      allowFreeSelfEnroll: Boolean(c.allow_free_self_enroll),
+      autoGrantOnPlan: Boolean(c.auto_grant_on_plan),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function registerForCohort(token: string, cohortCode: string) {
+  return call<{ enrolled: boolean; cohortCode: string }>(`/api/v2/billing/cohorts/${encodeURIComponent(cohortCode)}/register`, token, {});
+}
+
+/** The signed-in learner's current access, cohort memberships, and recent payments. */
 export async function loadMine(token: string, plans: Plan[]) {
-  const d = await call<{ entitlements: { features: string[]; validUntil: string }; payments: V2Payment[] }>('/api/v2/billing/me', token);
+  const d = await call<{
+    entitlements: { features: string[]; validUntil: string };
+    payments: V2Payment[];
+    cohorts?: Array<{ cohort_code: string; cohort_name: string; status: string }>;
+  }>('/api/v2/billing/me', token);
   const nameOf = (code: string) => plans.find((p) => p.slug === code)?.name ?? code;
   const transactions: Transaction[] = d.payments.map((p) => ({
     id: p.id, invoiceNumber: invoiceOf(p.id), planSlug: p.plan_code, planName: nameOf(p.plan_code), amountBdt: bdt(p.amount_paisa),
@@ -52,9 +117,15 @@ export async function loadMine(token: string, plans: Plan[]) {
     status: p.status === 'succeeded' ? 'verified' : p.status === 'pending' || p.status === 'under_review' ? 'pending' : 'failed', createdAt: p.created_at,
   }));
   const paid = d.payments.find((p) => p.status === 'succeeded');
-  const subscription: Subscription | null = d.entitlements.features.length && paid
-    ? { planSlug: paid.plan_code, tier: paid.plan_code, planName: nameOf(paid.plan_code), status: 'active', expiresAt: d.entitlements.validUntil } : null;
-  return { subscription, transactions };
+  const activeCohorts = (d.cohorts ?? []).filter((c) => c.status === 'active');
+  const subscription: Subscription | null = d.entitlements.features.length
+    ? paid
+      ? { planSlug: paid.plan_code, tier: paid.plan_code, planName: nameOf(paid.plan_code), status: 'active', expiresAt: d.entitlements.validUntil }
+      : activeCohorts[0]
+        ? { planSlug: activeCohorts[0].cohort_code, tier: 'cohort', planName: activeCohorts[0].cohort_name, status: 'active', expiresAt: d.entitlements.validUntil }
+        : { planSlug: 'granted', tier: 'granted', planName: 'Granted Benefits', status: 'active', expiresAt: d.entitlements.validUntil }
+    : null;
+  return { subscription, transactions, activeCohortCodes: activeCohorts.map((c) => c.cohort_code) };
 }
 
 /** Online checkout (SSLCommerz): returns the gateway page to send the learner to. */

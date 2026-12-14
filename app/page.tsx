@@ -4,7 +4,19 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { identify, track } from './components/analytics';
 import { AccessBar, useAccessPrefs } from './access-bar';
 import { bnDigits, dict, fmt } from './i18n';
-import { loadPlans, loadMine, startOnline, submitManual, type Plan, type ManualAccounts, type Transaction, type Subscription } from './api';
+import {
+  loadCohorts,
+  loadMine,
+  loadPlans,
+  registerForCohort,
+  startOnline,
+  submitManual,
+  type ManualAccounts,
+  type Plan,
+  type PublicCohort,
+  type Subscription,
+  type Transaction,
+} from './api';
 
 const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.app').replace(/\/+$/, '');
 const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').replace(/\/+$/, '');
@@ -60,6 +72,10 @@ export default function StandalonePayPage() {
 
   const [subscription, setSubscription] = useState<Subscription | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [cohorts, setCohorts] = useState<PublicCohort[]>([]);
+  const [activeCohortCodes, setActiveCohortCodes] = useState<string[]>([]);
+  const [cohortBusyCode, setCohortBusyCode] = useState<string | null>(null);
+  const [cohortNotice, setCohortNotice] = useState<string | null>(null);
 
   const [paymentMethod, setPaymentMethod] = useState<'bKash' | 'Nagad'>('bKash');
   const [payerAccount, setPayerAccount] = useState<string>('');
@@ -99,7 +115,7 @@ export default function StandalonePayPage() {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     // Unlisted: opened from the app (token in the hash), a plan link, a gateway return, or an existing session.
-    const cameFromFlow = ['plan', 'status', 'payment', 'paymentId', 'method'].some((k) => params.has(k))
+    const cameFromFlow = ['plan', 'cohort', 'status', 'payment', 'paymentId', 'method'].some((k) => params.has(k))
       || window.location.hash.includes('access_token=') || !!sessionStorage.getItem(TOKEN_STORAGE_KEY);
     setEntry(cameFromFlow ? 'ok' : 'direct');
     const v2Status = params.get('status');
@@ -145,9 +161,10 @@ export default function StandalonePayPage() {
     (async () => {
       setLoadingPlans(true);
       try {
-        const data = await loadPlans();
+        const [data, cohortList] = await Promise.all([loadPlans(), loadCohorts()]);
         if (!active) return;
         setPlans(data.plans);
+        setCohorts(cohortList);
         const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
         if (paid.length > 0) {
           setSelectedSlug((cur) => {
@@ -191,6 +208,7 @@ export default function StandalonePayPage() {
       const mine = await loadMine(token, plansRef.current);
       setSubscription(mine.subscription);
       setTransactions(mine.transactions);
+      setActiveCohortCodes(mine.activeCohortCodes);
     } catch {
       // ignore transient errors
     }
@@ -245,8 +263,29 @@ export default function StandalonePayPage() {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setAccessToken(null);
     setUserEmail('');
-    setSubscription(null);
-    setTransactions([]);
+      setSubscription(null);
+      setTransactions([]);
+      setActiveCohortCodes([]);
+    };
+
+  const handleJoinCohort = async (cohortCode: string) => {
+    if (!accessToken) {
+      setError('Sign in first to enroll in a cohort.');
+      return;
+    }
+    setError(null);
+    setCohortNotice(null);
+    setCohortBusyCode(cohortCode);
+    try {
+      await registerForCohort(accessToken, cohortCode);
+      setCohortNotice(`Joined cohort ${cohortCode}! Your benefits are now active.`);
+      await loadAccountAndBilling(accessToken);
+      setCohorts(await loadCohorts());
+    } catch (err: any) {
+      setError(err?.message || 'Unable to enroll in this cohort.');
+    } finally {
+      setCohortBusyCode(null);
+    }
   };
 
   const copyText = async (value: string, label: string) => {
@@ -568,6 +607,15 @@ export default function StandalonePayPage() {
                           )}
                         </div>
                         <div className="mt-1 text-sm text-[var(--muted)]">{plan.tagline || plan.billingPeriod}</div>
+                        {plan.registrationStatus && plan.registrationStatus !== 'always_open' && (
+                          <div className="mt-1 text-xs font-semibold text-[var(--brand)]">
+                            {plan.registrationStatus === 'open' && plan.registrationClosesAt
+                              ? `Deadline ${new Date(plan.registrationClosesAt).toLocaleDateString()}`
+                              : plan.registrationStatus === 'upcoming' && plan.registrationOpensAt
+                                ? `Opens ${new Date(plan.registrationOpensAt).toLocaleDateString()}`
+                                : 'Registration closed'}
+                          </div>
+                        )}
                         {(pct > 0 || plan.badgeText) && (
                           <span className="mt-3 inline-block rounded-full bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-bold text-[var(--ok)]">
                             {pct > 0 ? `${t.save} ${num(pct)}%` : plan.badgeText}
@@ -577,6 +625,82 @@ export default function StandalonePayPage() {
                     );
                   })}
                 </div>
+              )}
+
+              {cohorts.length > 0 && (
+                <section className={`${card} p-6 sm:p-7`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-xl font-bold">Batches &amp; Open Cohorts</h2>
+                      <p className="mt-1 text-xs text-[var(--muted)]">
+                        Register during an open window or unlock included cohort benefits via your plan.
+                      </p>
+                    </div>
+                  </div>
+                  {cohortNotice && (
+                    <div className="mt-3 rounded-xl bg-[var(--ok-soft)] p-3 text-xs font-bold text-[var(--ok)]">{cohortNotice}</div>
+                  )}
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                    {cohorts.map((c) => {
+                      const enrolled = activeCohortCodes.includes(c.code);
+                      const isOpen = c.registrationStatus === 'open';
+                      return (
+                        <div key={c.code} className="flex flex-col justify-between rounded-2xl border border-[var(--line)] bg-[var(--soft)] p-4">
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="font-bold">{c.name}</div>
+                              <span className="rounded-full bg-[var(--card)] px-2.5 py-0.5 text-[10px] font-bold uppercase text-[var(--brand)]">
+                                {c.registrationStatus}
+                              </span>
+                            </div>
+                            {c.batchName && <div className="mt-0.5 text-xs text-[var(--muted)]">{c.batchName}</div>}
+                            <div className="mt-1 text-xs text-[var(--muted)]">
+                              Reg: {new Date(c.registrationOpensAt).toLocaleDateString()} – {new Date(c.registrationClosesAt).toLocaleDateString()}
+                              {c.seatsRemaining !== null ? ` · ${c.seatsRemaining} seats left` : ''}
+                            </div>
+                            {c.effectiveFeatures.length > 0 && (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {c.effectiveFeatures.map((feat) => (
+                                  <span key={feat} className="rounded-md bg-[var(--card)] px-2 py-0.5 text-[11px] font-semibold">
+                                    {feat}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <div className="mt-3">
+                            {enrolled ? (
+                              <span className="inline-block rounded-xl bg-[var(--ok-soft)] px-3 py-1.5 text-xs font-bold text-[var(--ok)]">
+                                Benefits Active ✓
+                              </span>
+                            ) : isOpen && c.allowFreeSelfEnroll ? (
+                              <button
+                                type="button"
+                                disabled={cohortBusyCode === c.code}
+                                onClick={() => void handleJoinCohort(c.code)}
+                                className="rounded-xl bg-[var(--brand)] px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50"
+                              >
+                                {cohortBusyCode === c.code ? 'Enrolling…' : 'Join Cohort'}
+                              </button>
+                            ) : isOpen && c.planCode ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSlug(c.planCode!)}
+                                className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-xs font-bold"
+                              >
+                                Included with {c.planName || c.planCode}
+                              </button>
+                            ) : (
+                              <span className="text-xs text-[var(--muted)]">
+                                {c.registrationStatus === 'upcoming' ? 'Opening soon' : 'Staff assigned / closed'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
               )}
 
               {/* Account */}
