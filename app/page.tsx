@@ -159,11 +159,18 @@ export default function StandalonePayPage() {
     if (saved) setAccessToken(saved);
   }, []);
 
+  const cohortsSeqRef = React.useRef(0);
+  const accountSeqRef = React.useRef(0);
+
   const refreshCohorts = useCallback(async () => {
+    const seq = ++cohortsSeqRef.current;
     setCohortsError(null);
     try {
-      setCohorts(await loadCohorts());
+      const list = await loadCohorts();
+      if (cohortsSeqRef.current !== seq) return;
+      setCohorts(list);
     } catch (err: any) {
+      if (cohortsSeqRef.current !== seq) return;
       setCohortsError(err?.message || 'Could not load cohorts right now.');
     }
   }, []);
@@ -200,12 +207,13 @@ export default function StandalonePayPage() {
   }, [refreshCohorts]);
 
   const loadAccountAndBilling = useCallback(async (token: string) => {
+    const seq = ++accountSeqRef.current;
     try {
       if (SUPABASE_URL && SUPABASE_ANON_KEY) {
         const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
           headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
         });
-        if (accessTokenRef.current !== token) return;
+        if (accessTokenRef.current !== token || accountSeqRef.current !== seq) return;
         if (uRes.status === 401) {
           sessionStorage.removeItem(TOKEN_STORAGE_KEY);
           setAccessToken(null);
@@ -213,14 +221,14 @@ export default function StandalonePayPage() {
         }
         if (uRes.ok) {
           const uData = await uRes.json();
-          if (accessTokenRef.current !== token) return;
+          if (accessTokenRef.current !== token || accountSeqRef.current !== seq) return;
           if (uData?.email) setUserEmail(uData.email);
           if (uData?.id) identify(uData.id);
         }
       }
 
       const mine = await loadMine(token, plansRef.current);
-      if (accessTokenRef.current !== token) return;
+      if (accessTokenRef.current !== token || accountSeqRef.current !== seq) return;
       setSubscription(mine.subscription);
       setTransactions(mine.transactions);
       setActiveCohortCodes(mine.activeCohortCodes);
