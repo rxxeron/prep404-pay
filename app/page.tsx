@@ -27,6 +27,22 @@ const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const TOKEN_STORAGE_KEY = 'prep404_web_pay_token';
 // the open manual checkout, so a reload still shows the amount and deadline the learner was given
 const MANUAL_STORAGE_KEY = 'prep404_web_pay_manual';
+
+/** The signed-in account a token belongs to (its subject), so a saved checkout is only reused by the same learner. */
+function accountOf(token: string | null): string | null {
+  if (!token) return null;
+  try {
+    const part = token.split('.')[1] ?? '';
+    const json = atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='));
+    const sub = (JSON.parse(json) as { sub?: unknown }).sub;
+    return typeof sub === 'string' && sub ? sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/** An open checkout, with the account that opened it. */
+type SavedCheckout = ManualCheckout & { account: string | null };
 const APP_RETURN_URI = 'com.rxxxeron.prep404://billing-return';
 
 const SUPABASE_HOST = (() => {
@@ -88,7 +104,10 @@ export default function StandalonePayPage() {
   const [paymentMethod, setPaymentMethod] = useState<'bKash' | 'Nagad'>('bKash');
   const [payerAccount, setPayerAccount] = useState<string>('');
   const [providerTrxId, setProviderTrxId] = useState<string>('');
-  const [manual, setManualState] = useState<ManualCheckout | null>(null);
+  const [manual, setManualState] = useState<SavedCheckout | null>(null);
+  const manualRef = React.useRef<SavedCheckout | null>(null);
+  // goes up whenever the open checkout is dropped, so an amount request that was still waiting is ignored
+  const manualGenRef = React.useRef(0);
   const [opening, setOpening] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -119,7 +138,9 @@ export default function StandalonePayPage() {
     [paidPlans, selectedSlug],
   );
 
-  const setManual = useCallback((m: ManualCheckout | null) => {
+  const setManual = useCallback((m: SavedCheckout | null) => {
+    if (!m) manualGenRef.current++;
+    manualRef.current = m;
     setManualState(m);
     try {
       if (m) sessionStorage.setItem(MANUAL_STORAGE_KEY, JSON.stringify(m));
@@ -133,8 +154,9 @@ export default function StandalonePayPage() {
     try {
       const raw = sessionStorage.getItem(MANUAL_STORAGE_KEY);
       if (!raw) return;
-      const m = JSON.parse(raw) as ManualCheckout;
+      const m = JSON.parse(raw) as SavedCheckout;
       if (m?.paymentId) {
+        manualRef.current = m;
         setManualState(m);
         setSelectedSlug(m.planSlug);
         setPaymentMethod(m.wallet === 'nagad' ? 'Nagad' : 'bKash');
@@ -147,11 +169,14 @@ export default function StandalonePayPage() {
 
   // the amount belongs to one plan, wallet and number: changing any of them means asking for a new amount
   const walletKey = paymentMethod === 'bKash' ? 'bkash' : 'nagad';
+  // and to the learner who opened it: another account signing in in this tab starts over
   useEffect(() => {
-    if (manual && selectedPlan && (manual.planSlug !== selectedPlan?.slug || manual.wallet !== walletKey || manual.phone !== normalizeBdPhone(payerAccount))) {
+    if (!manual) return;
+    const otherAccount = !!accessToken && manual.account !== accountOf(accessToken);
+    if (otherAccount || (selectedPlan && (manual.planSlug !== selectedPlan.slug || manual.wallet !== walletKey || manual.phone !== normalizeBdPhone(payerAccount)))) {
       setManual(null);
     }
-  }, [manual, selectedPlan, walletKey, payerAccount, setManual]);
+  }, [manual, selectedPlan, walletKey, payerAccount, accessToken, setManual]);
 
   // keeps the minutes-left line current while an amount is open
   useEffect(() => {
@@ -187,12 +212,15 @@ export default function StandalonePayPage() {
       const rest = params.toString();
       window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
     }
+    // an open checkout saved in this tab wins over the link's plan and wallet, so a reload keeps its amount
+    let hasSavedCheckout = false;
+    try { hasSavedCheckout = !!sessionStorage.getItem(MANUAL_STORAGE_KEY); } catch { /* storage off */ }
     const planParam = params.get('plan');
     if (planParam === 'access' || planParam === 'free') setSpecialPlan(planParam);
-    else if (planParam) setSelectedSlug(planParam);
+    else if (planParam && !hasSavedCheckout) setSelectedSlug(planParam);
     const methodParam = params.get('method')?.toLowerCase();
-    if (methodParam === 'nagad') setPaymentMethod('Nagad');
-    if (methodParam === 'bkash') setPaymentMethod('bKash');
+    if (!hasSavedCheckout && methodParam === 'nagad') setPaymentMethod('Nagad');
+    if (!hasSavedCheckout && methodParam === 'bkash') setPaymentMethod('bKash');
 
     const hash = window.location.hash;
     if (hash && hash.includes('access_token=')) {
@@ -268,6 +296,7 @@ export default function StandalonePayPage() {
         if (accessTokenRef.current !== token || accountSeqRef.current !== seq) return;
         if (uRes.status === 401) {
           sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+          setManual(null);
           setAccessToken(null);
           return;
         }
@@ -399,7 +428,7 @@ export default function StandalonePayPage() {
 
   /** Step 1: open the checkout first, so the learner sees the exact amount and deadline before sending anything. */
   const handleOpenManual = async () => {
-    if (!accessToken || !selectedPlan) return;
+    if (!accessToken || !selectedPlan || opening || submitting) return;
     setError(null);
     setSuccessInfo(null);
     const normalizedPhone = normalizeBdPhone(payerAccount);
@@ -409,8 +438,13 @@ export default function StandalonePayPage() {
     }
     setOpening(true);
     track('payment_started', { method: paymentMethod.toLowerCase() });
+    const token = accessToken;
+    const gen = manualGenRef.current;
     try {
-      setManual(await openManual(accessToken, selectedPlan.slug, walletKey, normalizedPhone));
+      const m = await openManual(token, selectedPlan.slug, walletKey, normalizedPhone);
+      // signed out, switched account or started over while waiting: this amount is no longer wanted
+      if (accessTokenRef.current !== token || manualGenRef.current !== gen) return;
+      setManual({ ...m, account: accountOf(token) });
       setNowMs(Date.now());
     } catch (err: any) {
       setError(err?.message || 'Could not start the payment.');
@@ -438,11 +472,12 @@ export default function StandalonePayPage() {
 
     setSubmitting(true);
     try {
-      const r = await submitManualTrx(accessToken, manual.paymentId, trx);
+      const paymentId = manual.paymentId;
+      const r = await submitManualTrx(accessToken, paymentId, trx);
       setProviderTrxId('');
       track('payment_result', { status: r.pending ? 'pending' : 'success' });
       setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: takaOf(manual.amountPaisa), pending: r.pending });
-      setManual(null);
+      if (manualRef.current?.paymentId === paymentId) setManual(null);   // never drop a newer checkout
       await loadAccountAndBilling(accessToken);
     } catch (err: any) {
       track('payment_result', { status: 'failed' });
@@ -988,7 +1023,7 @@ export default function StandalonePayPage() {
                     {manualExpired ? (
                       <div role="alert" className="rounded-2xl bg-[var(--bad-soft)] p-4 text-sm text-[var(--bad)]">
                         <p>{t.expired}</p>
-                        <button type="button" onClick={() => void handleOpenManual()} disabled={opening} className="mt-3 rounded-xl bg-white px-4 py-2 font-bold text-gray-900 disabled:opacity-50">
+                        <button type="button" onClick={() => void handleOpenManual()} disabled={opening || submitting} className="mt-3 rounded-xl bg-white px-4 py-2 font-bold text-gray-900 disabled:opacity-50">
                           {opening ? t.gettingAmount : t.newAmount}
                         </button>
                       </div>
