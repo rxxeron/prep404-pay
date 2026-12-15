@@ -155,6 +155,14 @@ export default function StandalonePayPage() {
       const raw = sessionStorage.getItem(MANUAL_STORAGE_KEY);
       if (!raw) return;
       const m = JSON.parse(raw) as SavedCheckout;
+      // the account this visit signs in with: a token in the link, else the one kept in this tab
+      const linkToken = new URLSearchParams(window.location.hash.slice(1)).get('access_token');
+      const incoming = accountOf(linkToken || sessionStorage.getItem(TOKEN_STORAGE_KEY));
+      if (incoming && m?.account !== incoming) {
+        // another learner's checkout: drop it before it can change this visit's plan, wallet or number
+        sessionStorage.removeItem(MANUAL_STORAGE_KEY);
+        return;
+      }
       if (m?.paymentId) {
         manualRef.current = m;
         setManualState(m);
