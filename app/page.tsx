@@ -9,8 +9,11 @@ import {
   loadMine,
   loadPlans,
   registerForCohort,
+  openManual,
   startOnline,
-  submitManual,
+  submitManualTrx,
+  takaOf,
+  type ManualCheckout,
   type ManualAccounts,
   type Plan,
   type PublicCohort,
@@ -22,6 +25,8 @@ const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'https://prep404.app').repla
 const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 const TOKEN_STORAGE_KEY = 'prep404_web_pay_token';
+// the open manual checkout, so a reload still shows the amount and deadline the learner was given
+const MANUAL_STORAGE_KEY = 'prep404_web_pay_manual';
 const APP_RETURN_URI = 'com.rxxxeron.prep404://billing-return';
 
 const SUPABASE_HOST = (() => {
@@ -83,6 +88,9 @@ export default function StandalonePayPage() {
   const [paymentMethod, setPaymentMethod] = useState<'bKash' | 'Nagad'>('bKash');
   const [payerAccount, setPayerAccount] = useState<string>('');
   const [providerTrxId, setProviderTrxId] = useState<string>('');
+  const [manual, setManualState] = useState<ManualCheckout | null>(null);
+  const [opening, setOpening] = useState<boolean>(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [successInfo, setSuccessInfo] = useState<{
@@ -102,12 +110,55 @@ export default function StandalonePayPage() {
   const t = dict[prefs.lang];
   const num = (v: string | number) => (prefs.lang === 'bn' ? bnDigits(String(v)) : String(v));
   const money = (v: number) => `৳${num(v.toLocaleString('en-US'))}`;
+  // the amount to send is shown to the paisa, since the wallet SMS has to match it exactly
+  const exactMoney = (v: number) => (Number.isInteger(v) ? money(v) : `৳${num(v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}`);
 
   const paidPlans = useMemo(() => plans.filter((p) => p.tier !== 'free' && p.priceBdt > 0), [plans]);
   const selectedPlan = useMemo(
     () => paidPlans.find((p) => p.slug === selectedSlug) || paidPlans[0] || null,
     [paidPlans, selectedSlug],
   );
+
+  const setManual = useCallback((m: ManualCheckout | null) => {
+    setManualState(m);
+    try {
+      if (m) sessionStorage.setItem(MANUAL_STORAGE_KEY, JSON.stringify(m));
+      else sessionStorage.removeItem(MANUAL_STORAGE_KEY);
+    } catch {
+      // storage can be off (private mode); the server still returns the same open checkout when asked again
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(MANUAL_STORAGE_KEY);
+      if (!raw) return;
+      const m = JSON.parse(raw) as ManualCheckout;
+      if (m?.paymentId) {
+        setManualState(m);
+        setSelectedSlug(m.planSlug);
+        setPaymentMethod(m.wallet === 'nagad' ? 'Nagad' : 'bKash');
+        setPayerAccount(m.phone);
+      }
+    } catch {
+      // a broken saved value is ignored
+    }
+  }, []);
+
+  // the amount belongs to one plan, wallet and number: changing any of them means asking for a new amount
+  const walletKey = paymentMethod === 'bKash' ? 'bkash' : 'nagad';
+  useEffect(() => {
+    if (manual && selectedPlan && (manual.planSlug !== selectedPlan?.slug || manual.wallet !== walletKey || manual.phone !== normalizeBdPhone(payerAccount))) {
+      setManual(null);
+    }
+  }, [manual, selectedPlan, walletKey, payerAccount, setManual]);
+
+  // keeps the minutes-left line current while an amount is open
+  useEffect(() => {
+    if (!manual?.expiresAt) return;
+    const id = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, [manual?.expiresAt]);
 
   const viewedPlan = specialPlan ?? selectedPlan?.slug ?? null;
   useEffect(() => {
@@ -285,6 +336,7 @@ export default function StandalonePayPage() {
 
   const handleSignOut = () => {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    setManual(null);
     setAccessToken(null);
     setUserEmail('');
       setSubscription(null);
@@ -345,30 +397,52 @@ export default function StandalonePayPage() {
     }
   };
 
-  const handleCheckoutSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  /** Step 1: open the checkout first, so the learner sees the exact amount and deadline before sending anything. */
+  const handleOpenManual = async () => {
     if (!accessToken || !selectedPlan) return;
     setError(null);
     setSuccessInfo(null);
-
     const normalizedPhone = normalizeBdPhone(payerAccount);
-    const trx = providerTrxId.trim().toUpperCase();
     if (!isValidBdPhone(normalizedPhone)) {
-      setError('Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).');
+      setError(t.enterPhoneFirst);
       return;
     }
+    setOpening(true);
+    track('payment_started', { method: paymentMethod.toLowerCase() });
+    try {
+      setManual(await openManual(accessToken, selectedPlan.slug, walletKey, normalizedPhone));
+      setNowMs(Date.now());
+    } catch (err: any) {
+      setError(err?.message || 'Could not start the payment.');
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  /** Step 2: the TrxID from the confirmation SMS, for the checkout opened above. */
+  const handleCheckoutSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accessToken || !selectedPlan) return;
+    if (!manual) {
+      await handleOpenManual();
+      return;
+    }
+    setError(null);
+    setSuccessInfo(null);
+
+    const trx = providerTrxId.trim().toUpperCase();
     if (trx.length < 6) {
       setError(`Enter the full ${paymentMethod} Transaction ID (TrxID) from your confirmation SMS.`);
       return;
     }
 
     setSubmitting(true);
-    track('payment_started', { method: paymentMethod.toLowerCase() });
     try {
-      const r = await submitManual(accessToken, selectedPlan.slug, paymentMethod === 'bKash' ? 'bkash' : 'nagad', normalizedPhone, trx);
+      const r = await submitManualTrx(accessToken, manual.paymentId, trx);
       setProviderTrxId('');
       track('payment_result', { status: r.pending ? 'pending' : 'success' });
-      setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: r.amountBdt, pending: r.pending });
+      setSuccessInfo({ invoiceNumber: r.invoiceNumber, trxId: trx, method: paymentMethod, amount: takaOf(manual.amountPaisa), pending: r.pending });
+      setManual(null);
       await loadAccountAndBilling(accessToken);
     } catch (err: any) {
       track('payment_result', { status: 'failed' });
@@ -386,6 +460,14 @@ export default function StandalonePayPage() {
   const onlineAvailable = checkoutMode === 'live_gateway';
   const trxClean = providerTrxId.trim();
   const trxLooksRight = /^[A-Za-z0-9]{8,12}$/.test(trxClean);
+  const manualAmount = manual ? takaOf(manual.amountPaisa) : null;
+  const manualExpired = Boolean(manual?.expiresAt && nowMs >= Date.parse(manual.expiresAt));
+  const minutesLeft = manual?.expiresAt ? Math.max(0, Math.ceil((Date.parse(manual.expiresAt) - nowMs) / 60_000)) : null;
+  const deadline = manual?.expiresAt
+    ? new Date(manual.expiresAt).toLocaleTimeString(prefs.lang === 'bn' ? 'bn-BD' : 'en-BD', { hour: 'numeric', minute: '2-digit' })
+    : null;
+  // what the summary shows as the total: the exact amount to send once it's known
+  const totalBdt = tab === 'manual' && manualAmount !== null ? manualAmount : selectedPlan?.priceBdt ?? 0;
   const discount =
     selectedPlan?.originalPriceBdt && selectedPlan.originalPriceBdt > selectedPlan.priceBdt
       ? selectedPlan.originalPriceBdt - selectedPlan.priceBdt
@@ -856,11 +938,19 @@ export default function StandalonePayPage() {
                         </button>
                       ))}
                     </div>
+                    <label className="block">
+                      <span className={label}>{t.senderNumber}</span>
+                      <input type="tel" inputMode="tel" required value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
+                    </label>
+                    {!manual ? (
+                      <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{t.firstStep}</p>
+                    ) : (
+                    <>
                     <div className="grid gap-6 md:grid-cols-[1fr_260px]">
                       <ol className="space-y-4">
                         {[
                           fmt(isMerchant ? t.sendStep1Merchant : t.sendStep1, { m: paymentMethod, u: ussdCode }),
-                          fmt(t.sendStep2, { a: num(selectedPlan?.priceBdt ?? 0), n: activeNumber || '—' }),
+                          fmt(t.sendStep2, { a: exactMoney(manualAmount ?? 0).slice(1), n: activeNumber || '—' }),
                           t.sendStep3,
                           t.sendStep4,
                         ].map((s, i) => (
@@ -895,11 +985,24 @@ export default function StandalonePayPage() {
                         )}
                       </div>
                     </div>
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <label className="block">
-                        <span className={label}>{t.senderNumber}</span>
-                        <input type="tel" inputMode="tel" required value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
-                      </label>
+                    {manualExpired ? (
+                      <div role="alert" className="rounded-2xl bg-[var(--bad-soft)] p-4 text-sm text-[var(--bad)]">
+                        <p>{t.expired}</p>
+                        <button type="button" onClick={() => void handleOpenManual()} disabled={opening} className="mt-3 rounded-xl bg-white px-4 py-2 font-bold text-gray-900 disabled:opacity-50">
+                          {opening ? t.gettingAmount : t.newAmount}
+                        </button>
+                      </div>
+                    ) : (
+                      deadline && (
+                        <p className="rounded-2xl bg-[var(--warn-soft)] p-4 text-sm font-bold">
+                          {fmt(t.sendBy, { t: deadline, m: num(minutesLeft ?? 0) })}
+                        </p>
+                      )
+                    )}
+                    {manual.matchDiscountPaisa > 0 && (
+                      <p className="text-xs text-[var(--muted)]">{fmt(t.matchOffNote, { d: num(takaOf(manual.matchDiscountPaisa)) })}</p>
+                    )}
+                    <div>
                       <label className="block">
                         <span className={label}>{t.trxid}</span>
                         <input
@@ -918,6 +1021,11 @@ export default function StandalonePayPage() {
                         )}
                       </label>
                     </div>
+                    <button type="button" onClick={() => setManual(null)} className="text-sm font-bold text-[var(--brand)] underline">
+                      {t.changeDetails}
+                    </button>
+                    </>
+                    )}
                     <p className="text-xs text-[var(--muted)]">{t.never}</p>
                   </form>
                 )}
@@ -979,6 +1087,12 @@ export default function StandalonePayPage() {
                       <dd className="text-[var(--ok)]">− {money(discount)}</dd>
                     </div>
                   )}
+                  {tab === 'manual' && manual && manual.matchDiscountPaisa > 0 && (
+                    <div className="flex justify-between">
+                      <dt className="text-[var(--muted)]">{t.matchOff}</dt>
+                      <dd className="text-[var(--ok)]">− {exactMoney(takaOf(manual.matchDiscountPaisa))}</dd>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <dt className="text-[var(--muted)]">{t.gatewayFee}</dt>
                     <dd>{money(0)}</dd>
@@ -986,13 +1100,13 @@ export default function StandalonePayPage() {
                 </dl>
                 <div className="mt-4 flex items-baseline justify-between">
                   <span className="font-bold">{t.total}</span>
-                  <span className="font-display text-4xl font-extrabold">{money(selectedPlan?.priceBdt ?? 0)}</span>
+                  <span className="font-display text-4xl font-extrabold">{exactMoney(totalBdt)}</span>
                 </div>
                 <button
                   type={tab === 'manual' ? 'submit' : 'button'}
                   form={tab === 'manual' ? 'manual-form' : undefined}
                   onClick={tab === 'online' ? primaryAction : undefined}
-                  disabled={!accessToken || !selectedPlan || submitting || gatewayBusy || (tab === 'online' && !onlineAvailable)}
+                  disabled={!accessToken || !selectedPlan || submitting || opening || gatewayBusy || (tab === 'online' && !onlineAvailable)}
                   className="mt-5 h-14 w-full rounded-2xl bg-[var(--brand)] font-bold text-white shadow-lg shadow-[var(--brand)]/25 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {!accessToken
@@ -1001,9 +1115,13 @@ export default function StandalonePayPage() {
                       ? gatewayBusy
                         ? t.opening
                         : fmt(t.payWith, { a: num(selectedPlan?.priceBdt ?? 0) })
-                      : submitting
-                        ? t.submitting
-                        : fmt(t.submitTrx, { a: num(selectedPlan?.priceBdt ?? 0), m: paymentMethod })}
+                      : !manual
+                        ? opening
+                          ? t.gettingAmount
+                          : t.getAmount
+                        : submitting
+                          ? t.submitting
+                          : fmt(t.submitTrx, { a: exactMoney(manualAmount ?? 0).slice(1), m: paymentMethod })}
                 </button>
                 <p className="mt-3 text-center text-xs text-[var(--muted)]">{t.agree}</p>
               </section>

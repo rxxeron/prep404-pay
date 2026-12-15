@@ -80,7 +80,17 @@
     "access": "Accessibility",
     "textSize": "Text size",
     "dark": "Dark mode",
-    "lowData": "Low data"
+    "lowData": "Low data",
+    "getAmount": "Get the amount to send",
+    "gettingAmount": "Getting your amount…",
+    "firstStep": "Enter the number you'll send from, then get your exact amount. Please don't send money before you see it.",
+    "sendBy": "Send it by {t} ({m} min left).",
+    "matchOff": "Matching discount",
+    "matchOffNote": "Your amount is ৳{d} under the price, so we can match your payment to you.",
+    "expired": "The time for this amount is up. If you already sent it, enter the TrxID and finance will check it. If not, get a new amount.",
+    "newAmount": "Get a new amount",
+    "changeDetails": "Change wallet or number",
+    "enterPhoneFirst": "Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX)."
   },
   "bn": {
     "secure": "নিরাপদ পেমেন্ট",
@@ -163,6 +173,16 @@
     "access": "অ্যাক্সেসিবিলিটি",
     "textSize": "লেখার আকার",
     "dark": "ডার্ক মোড",
-    "lowData": "লো ডেটা"
+    "lowData": "লো ডেটা",
+    "getAmount": "পাঠানোর টাকার পরিমাণ দেখুন",
+    "gettingAmount": "আপনার টাকার পরিমাণ আনা হচ্ছে…",
+    "firstStep": "যে নম্বর থেকে পাঠাবেন সেটি দিন, তারপর আপনার সঠিক টাকার পরিমাণ দেখুন। পরিমাণ দেখার আগে টাকা পাঠাবেন না।",
+    "sendBy": "{t}-এর মধ্যে পাঠান ({m} মিনিট বাকি)।",
+    "matchOff": "মেলানোর ছাড়",
+    "matchOffNote": "আপনার পেমেন্ট আপনার সাথে মেলাতে দাম থেকে ৳{d} কম রাখা হয়েছে।",
+    "expired": "এই পরিমাণের সময় শেষ। আগেই পাঠিয়ে থাকলে TrxID দিন, ফাইন্যান্স যাচাই করবে। না পাঠিয়ে থাকলে নতুন পরিমাণ নিন।",
+    "newAmount": "নতুন পরিমাণ নিন",
+    "changeDetails": "ওয়ালেট বা নম্বর বদলান",
+    "enterPhoneFirst": "সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর দিন (যেমন 017XXXXXXXX)।"
   }
 }
