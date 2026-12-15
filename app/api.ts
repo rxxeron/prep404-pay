@@ -131,9 +131,23 @@ export async function startOnline(token: string, planCode: string, phone?: strin
   return d.gatewayUrl;
 }
 
-/** Manual bKash / Nagad: open a payment, then submit the TrxID. Auto-approved when the wallet SMS already matched. */
-export async function submitManual(token: string, planCode: string, wallet: 'bkash' | 'nagad', phone: string, txnId: string) {
-  const p = await call<{ paymentId: string; amountPaisa: number }>('/api/v2/billing/checkout', token, { planCode, provider: 'manual', wallet, phone });
-  const r = await call<{ status: 'succeeded' | 'under_review' }>(`/api/v2/billing/payments/${p.paymentId}/manual`, token, { txnId });
-  return { paymentId: p.paymentId, invoiceNumber: invoiceOf(p.paymentId), amountBdt: bdt(p.amountPaisa), pending: r.status !== 'succeeded' };
+/** Manual bKash / Nagad, step 1: open the checkout before any money is sent. The server answers with the exact amount
+ *  to send (a few taka under the price, unique among open checkouts on that wallet, so the wallet SMS pins this payment)
+ *  and when that amount runs out. Asking again with the same plan, wallet and number returns the same open checkout. */
+export interface ManualCheckout { paymentId: string; planSlug: string; wallet: 'bkash' | 'nagad'; phone: string;
+  amountPaisa: number; matchDiscountPaisa: number; expiresAt: string | null }
+export async function openManual(token: string, planCode: string, wallet: 'bkash' | 'nagad', phone: string): Promise<ManualCheckout> {
+  const d = await call<{ paymentId: string; amountPaisa: number; matchDiscountPaisa?: number; expiresAt?: string }>(
+    '/api/v2/billing/checkout', token, { planCode, provider: 'manual', wallet, phone });
+  return { paymentId: d.paymentId, planSlug: planCode, wallet, phone, amountPaisa: Number(d.amountPaisa),
+    matchDiscountPaisa: Number(d.matchDiscountPaisa ?? 0), expiresAt: d.expiresAt ?? null };
 }
+
+/** Manual bKash / Nagad, step 2: the TrxID from the SMS. Settled at once when the wallet's SMS already matched. */
+export async function submitManualTrx(token: string, paymentId: string, txnId: string) {
+  const r = await call<{ status: 'succeeded' | 'under_review' }>(`/api/v2/billing/payments/${paymentId}/manual`, token, { txnId });
+  return { invoiceNumber: invoiceOf(paymentId), pending: r.status !== 'succeeded' };
+}
+
+/** Paisa to taka for display, keeping any paisa (the amount to send must be shown exactly). */
+export const takaOf = (paisa: number) => paisa / 100;
