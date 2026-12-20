@@ -5,6 +5,7 @@ import { identify, track } from './components/analytics';
 import { AccessBar, useAccessPrefs } from './access-bar';
 import { bnDigits, dict, fmt } from './i18n';
 import {
+  checkCoupon,
   loadCohorts,
   loadMine,
   loadPlans,
@@ -122,6 +123,10 @@ export default function StandalonePayPage() {
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [gatewayBusy, setGatewayBusy] = useState<boolean>(false);
   const [gatewayResult, setGatewayResult] = useState<{ status: string; invoice: string } | null>(null);
+  const [couponInput, setCouponInput] = useState<string>('');
+  const [couponBusy, setCouponBusy] = useState<boolean>(false);
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountBdt: number; finalBdt: number } | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
   const [tab, setTab] = useState<'online' | 'manual'>('manual');
   const [specialPlan, setSpecialPlan] = useState<'access' | 'free' | null>(null);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
@@ -273,8 +278,20 @@ export default function StandalonePayPage() {
         const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
         if (paid.length > 0) {
           setSelectedSlug((cur) => {
+            const key = cur.toLowerCase();
             if (paid.some((p: Plan) => p.slug === cur)) return cur;
-            const loose = paid.find((p: Plan) => p.tier === cur || p.slug.startsWith(cur));
+            const seasonMatch = paid.find(
+              (p: Plan) =>
+                p.slug.toLowerCase() === `${key}_season` ||
+                (p.slug.toLowerCase().includes(key) && p.slug.toLowerCase().includes('season')),
+            );
+            if (seasonMatch) return seasonMatch.slug;
+            const loose = paid.find(
+              (p: Plan) =>
+                p.tier.toLowerCase() === key ||
+                p.slug.toLowerCase().includes(key) ||
+                p.name.toLowerCase().includes(key),
+            );
             return loose ? loose.slug : paid[0].slug;
           });
         }
@@ -425,7 +442,7 @@ export default function StandalonePayPage() {
     const phone = normalizeBdPhone(payerAccount);
     setGatewayBusy(true);
     try {
-      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
+      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined, appliedCoupon?.code);
       window.location.assign(safeHttpsRedirect(gatewayUrl));
     } catch (err: any) {
       track('payment_result', { status: 'failed' });
@@ -449,7 +466,7 @@ export default function StandalonePayPage() {
     const token = accessToken;
     const gen = manualGenRef.current;
     try {
-      const m = await openManual(token, selectedPlan.slug, walletKey, normalizedPhone);
+      const m = await openManual(token, selectedPlan.slug, walletKey, normalizedPhone, appliedCoupon?.code);
       // signed out, switched account or started over while waiting: this amount is no longer wanted
       if (accessTokenRef.current !== token || manualGenRef.current !== gen) return;
       setManual({ ...m, account: accountOf(token) });
@@ -743,7 +760,7 @@ export default function StandalonePayPage() {
                         type="button"
                         role="radio"
                         aria-checked={selected}
-                        onClick={() => setSelectedSlug(plan.slug)}
+                        onClick={() => { setSelectedSlug(plan.slug); setAppliedCoupon(null); setCouponError(null); }}
                         className={`relative rounded-3xl border-2 bg-[var(--card)] p-5 text-left transition ${
                           selected ? 'border-[var(--brand)] shadow-lg shadow-[var(--brand)]/10' : 'border-[var(--line)] hover:border-[var(--muted)]/40'
                         }`}
@@ -917,8 +934,74 @@ export default function StandalonePayPage() {
               </section>
 
               {/* Payment */}
-              <section className={`${card} p-6 sm:p-7`}>
+              <section className={`${card} p-6 sm:p-7 pb-24`}>
                 <h2 className="font-display text-xl font-bold">{t.howPay}</h2>
+
+                {/* Promo / Coupon Code */}
+                {selectedPlan && (
+                  <div className="mt-4 rounded-2xl border border-[var(--line)] bg-[var(--soft)] p-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={couponInput}
+                        onChange={(e) => {
+                          setCouponInput(e.target.value.toUpperCase());
+                          setCouponError(null);
+                        }}
+                        placeholder="Promo / coupon code (optional)"
+                        aria-label="Promo or coupon code"
+                        className="h-11 min-w-[180px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 font-mono text-sm uppercase focus:border-[var(--brand)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={couponBusy || !couponInput.trim()}
+                        onClick={async () => {
+                          if (!selectedPlan || !couponInput.trim()) return;
+                          setCouponBusy(true);
+                          setCouponError(null);
+                          try {
+                            const res = await checkCoupon(accessToken, couponInput.trim(), selectedPlan.slug);
+                            if (res.valid) {
+                              const disc = Math.round(Number(res.discountPaisa ?? 0) / 100);
+                              const fin = res.finalPaisa != null ? Math.round(Number(res.finalPaisa) / 100) : Math.max(0, selectedPlan.priceBdt - disc);
+                              setAppliedCoupon({ code: res.code || couponInput.trim().toUpperCase(), discountBdt: disc, finalBdt: fin });
+                            } else {
+                              setAppliedCoupon(null);
+                              setCouponError(res.message || 'Invalid or expired coupon code.');
+                            }
+                          } catch (err: any) {
+                            setAppliedCoupon(null);
+                            setCouponError(err?.message || 'Could not validate coupon code.');
+                          } finally {
+                            setCouponBusy(false);
+                          }
+                        }}
+                        className="min-h-11 rounded-xl bg-[var(--brand)] px-4 text-sm font-bold text-white disabled:opacity-50"
+                      >
+                        {couponBusy ? 'Checking…' : 'Apply'}
+                      </button>
+                      {appliedCoupon && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAppliedCoupon(null);
+                            setCouponInput('');
+                            setCouponError(null);
+                          }}
+                          className="min-h-11 rounded-xl border border-[var(--line)] px-3 text-xs font-semibold"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    {appliedCoupon && (
+                      <p className="mt-2 text-xs font-semibold text-emerald-700">
+                        Applied <strong>{appliedCoupon.code}</strong>: −{money(appliedCoupon.discountBdt)} off · New total: <strong>{money(appliedCoupon.finalBdt)}</strong>
+                      </p>
+                    )}
+                    {couponError && <p className="mt-2 text-xs font-semibold text-rose-600">{couponError}</p>}
+                  </div>
+                )}
                 <div role="tablist" className="mt-5 grid grid-cols-2 gap-1 rounded-2xl bg-[var(--soft)] p-1.5">
                   {(
                     [
