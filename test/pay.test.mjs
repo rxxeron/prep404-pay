@@ -128,3 +128,29 @@ test('the deploy workflow has no setting twice (GitHub refuses the whole file)',
     assert.deepEqual(keys, [...new Set(keys)]);
   }
 });
+
+test('a payment already open keeps its TrxID form: no promo change, no way out when no number is set', async () => {
+  sessionStorage.setItem('prep404_web_pay_manual', JSON.stringify({ paymentId: 'pay-1', amountPaisa: 49900, matchDiscountPaisa: 0, planSlug: 'pro_monthly', wallet: 'bkash', phone: '01712345678', account: null }));
+  const { ui } = await open({ accounts: none, coupon: good });
+  const trx = () => ui.host.querySelector('input[aria-describedby=trx-hint]');
+  assert.ok(trx());
+  await ui.fill(promo(ui), 'SAVE12');
+  await ui.click(button(ui, 'Apply'));
+  await ui.settle();
+  assert.ok(trx());
+  assert.doesNotMatch(ui.text(), /SAVE12 applied/);
+  assert.equal(button(ui, 'Change wallet or number'), undefined);
+});
+
+test('no payment can start while a promo code is being checked', async () => {
+  let finish;
+  const { ui, posts } = await open({ coupon: () => new Promise((done) => { finish = () => done(good()); }) });
+  await ui.fill(ui.host.querySelector('#manual-form input[type=tel]'), '01712345678');
+  await ui.fill(promo(ui), 'SAVE12');
+  await ui.click(button(ui, 'Apply'));
+  await ui.submit(ui.host.querySelector('#manual-form'));
+  assert.deepEqual(posts.map(([url]) => url), ['coupons/check']);
+  finish();
+  await ui.settle();
+  assert.match(ui.text(), /SAVE12 applied/);
+});

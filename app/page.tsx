@@ -451,7 +451,7 @@ export default function StandalonePayPage() {
   };
 
   const handleGatewayCheckout = async () => {
-    if (!accessToken || !selectedPlan) return;
+    if (!accessToken || !selectedPlan || couponBusy) return;
     setError(null);
     setGatewayResult(null);
     track('payment_started', { method: 'gateway' });
@@ -467,9 +467,12 @@ export default function StandalonePayPage() {
     }
   };
 
+  // an open or starting payment has its price set; changing the code would also drop the form that takes its TrxID
+  const couponLocked = couponBusy || opening || submitting || gatewayBusy || !!manual;
+
   const applyCoupon = async () => {
     const code = couponInput.trim().toUpperCase();
-    if (!selectedPlan || !code) return;
+    if (!selectedPlan || !code || couponLocked) return;
     if (!accessToken) {
       setCouponError('Sign in to use a promo code.');
       return;
@@ -481,7 +484,6 @@ export default function StandalonePayPage() {
       const coupon = await checkCoupon(accessToken, code, selectedPlan.slug);
       if (couponGenRef.current !== gen) return;
       setAppliedCoupon(coupon);
-      setManual(null);   // an amount already given doesn't include this code
     } catch (err: any) {
       if (couponGenRef.current !== gen) return;
       setAppliedCoupon(null);
@@ -493,17 +495,17 @@ export default function StandalonePayPage() {
   };
 
   const removeCoupon = () => {
+    if (couponLocked) return;
     couponGenRef.current++;
     setCouponBusy(false);
     setAppliedCoupon(null);
     setCouponInput('');
     setCouponError(null);
-    setManual(null);
   };
 
   /** Step 1: open the checkout first, so the learner sees the exact amount and deadline before sending anything. */
   const handleOpenManual = async () => {
-    if (!accessToken || !selectedPlan || opening || submitting) return;
+    if (!accessToken || !selectedPlan || opening || submitting || couponBusy) return;
     setError(null);
     setSuccessInfo(null);
     const normalizedPhone = normalizeBdPhone(payerAccount);
@@ -1013,7 +1015,7 @@ export default function StandalonePayPage() {
                       />
                       <button
                         type="button"
-                        disabled={couponBusy || !couponInput.trim()}
+                        disabled={couponLocked || !couponInput.trim()}
                         onClick={() => void applyCoupon()}
                         className="min-h-11 rounded-xl bg-[var(--brand)] px-4 text-sm font-bold text-white disabled:opacity-50"
                       >
@@ -1022,8 +1024,9 @@ export default function StandalonePayPage() {
                       {appliedCoupon && (
                         <button
                           type="button"
+                          disabled={couponLocked}
                           onClick={removeCoupon}
-                          className="min-h-11 rounded-xl border border-[var(--line)] px-3 text-xs font-semibold"
+                          className="disabled:opacity-50 min-h-11 rounded-xl border border-[var(--line)] px-3 text-xs font-semibold"
                         >
                           {tr('Remove')}
                         </button>
@@ -1032,6 +1035,11 @@ export default function StandalonePayPage() {
                     {appliedCoupon && (
                       <p role="status" className="mt-2 text-xs font-semibold text-[var(--ok)]">
                         {fmt(tr('{c} applied: {d} off'), { c: appliedCoupon.code, d: exactMoney(appliedCoupon.discountBdt) })}
+                      </p>
+                    )}
+                    {manual && (
+                      <p className="mt-2 text-xs text-[var(--muted)]">
+                        {tr('The promo code can’t change while a payment is open. If you already sent the money, enter its TrxID below.')}
                       </p>
                     )}
                     {couponError && <p role="alert" className="mt-2 text-xs font-semibold text-[var(--bad)]">{tr(couponError)}</p>}
@@ -1104,7 +1112,7 @@ export default function StandalonePayPage() {
                     </div>
                     <label className="block">
                       <span className={label}>{t.senderNumber}</span>
-                      <input type="tel" inputMode="tel" required value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
+                      <input type="tel" inputMode="tel" required readOnly={noWallets} value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
                     </label>
                     {!manual ? (
                       <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{t.firstStep}</p>
@@ -1185,9 +1193,12 @@ export default function StandalonePayPage() {
                         )}
                       </label>
                     </div>
-                    <button type="button" onClick={() => setManual(null)} className="text-sm font-bold text-[var(--brand)] underline">
-                      {t.changeDetails}
-                    </button>
+                    {/* with no number set, a new amount can't be asked for, so leaving this form would lose it */}
+                    {!noWallets && (
+                      <button type="button" onClick={() => setManual(null)} className="text-sm font-bold text-[var(--brand)] underline">
+                        {t.changeDetails}
+                      </button>
+                    )}
                     </>
                     )}
                     <p className="text-xs text-[var(--muted)]">{t.never}</p>
@@ -1276,7 +1287,7 @@ export default function StandalonePayPage() {
                   type={tab === 'manual' ? 'submit' : 'button'}
                   form={tab === 'manual' ? 'manual-form' : undefined}
                   onClick={tab === 'online' ? primaryAction : undefined}
-                  disabled={!accessToken || !selectedPlan || submitting || opening || gatewayBusy || loadingPlans || closed || (tab === 'manual' && !activeNumber && !manual)}
+                  disabled={!accessToken || !selectedPlan || submitting || opening || gatewayBusy || couponBusy || loadingPlans || closed || (tab === 'manual' && !activeNumber && !manual)}
                   className="mt-5 h-14 w-full rounded-2xl bg-[var(--brand)] font-bold text-white shadow-lg shadow-[var(--brand)]/25 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {closed && !loadingPlans

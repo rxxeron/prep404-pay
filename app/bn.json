@@ -49,6 +49,7 @@
   "Promo / coupon code (optional)": "প্রোমো / কুপন কোড (ঐচ্ছিক)",
   "Sign in to use a promo code.": "প্রোমো কোড ব্যবহার করতে সাইন ইন করুন।",
   "Apply": "প্রয়োগ করুন",
+  "The promo code can’t change while a payment is open. If you already sent the money, enter its TrxID below.": "পেমেন্ট খোলা থাকলে প্রোমো কোড বদলানো যায় না। টাকা আগেই পাঠিয়ে থাকলে নিচে TrxID দিন।",
   "Checking…": "যাচাই হচ্ছে…",
   "Remove": "সরান",
   "Promo code {c}": "প্রোমো কোড {c}",
