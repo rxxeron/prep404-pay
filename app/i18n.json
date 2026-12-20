@@ -52,7 +52,7 @@
     "signInFirst": "Sign in to continue",
     "opening": "Opening secure payment…",
     "submitting": "Checking your TrxID…",
-    "agree": "By paying you agree to the Terms and the 7-day refund policy.",
+    "agree": "By paying you agree to the {terms} and the {refund}.",
     "unlock": "What you unlock",
     "never": "Never share your PIN or OTP with anyone.",
     "history": "Billing history",
@@ -90,7 +90,12 @@
     "expired": "The time for this amount is up. If you already sent it, enter the TrxID and finance will check it. If not, get a new amount.",
     "newAmount": "Get a new amount",
     "changeDetails": "Change wallet or number",
-    "enterPhoneFirst": "Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX)."
+    "enterPhoneFirst": "Enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).",
+    "terms": "Terms",
+    "refund": "7-day refund policy",
+    "payOnlineOffSub": "Not available yet",
+    "payClosed": "We can’t take payments just yet. Please check back soon, and don’t send money to any number for now.",
+    "payClosedBtn": "Payments not open yet"
   },
   "bn": {
     "secure": "নিরাপদ পেমেন্ট",
@@ -145,7 +150,7 @@
     "signInFirst": "চালিয়ে যেতে সাইন ইন করুন",
     "opening": "নিরাপদ পেমেন্ট খুলছে…",
     "submitting": "TrxID যাচাই হচ্ছে…",
-    "agree": "পেমেন্ট করলে আপনি শর্তাবলি ও ৭ দিনের রিফান্ড নীতিতে সম্মত হচ্ছেন।",
+    "agree": "পেমেন্ট করলে আপনি {terms} ও {refund} মেনে নিচ্ছেন।",
     "unlock": "যা যা পাবেন",
     "never": "কখনো কাউকে পিন বা OTP দেবেন না।",
     "history": "পেমেন্টের ইতিহাস",
@@ -183,6 +188,11 @@
     "expired": "এই পরিমাণের সময় শেষ। আগেই পাঠিয়ে থাকলে TrxID দিন, ফাইন্যান্স যাচাই করবে। না পাঠিয়ে থাকলে নতুন পরিমাণ নিন।",
     "newAmount": "নতুন পরিমাণ নিন",
     "changeDetails": "ওয়ালেট বা নম্বর বদলান",
-    "enterPhoneFirst": "সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর দিন (যেমন 017XXXXXXXX)।"
+    "enterPhoneFirst": "সঠিক ১১ সংখ্যার বাংলাদেশি মোবাইল নম্বর দিন (যেমন 017XXXXXXXX)।",
+    "terms": "শর্তাবলি",
+    "refund": "৭ দিনের রিফান্ড নীতি",
+    "payOnlineOffSub": "এখনো চালু হয়নি",
+    "payClosed": "আমরা এখনো পেমেন্ট নিতে পারছি না। কিছুদিন পর আবার দেখুন, আপাতত কোনো নম্বরে টাকা পাঠাবেন না।",
+    "payClosedBtn": "পেমেন্ট এখনো চালু হয়নি"
   }
 }

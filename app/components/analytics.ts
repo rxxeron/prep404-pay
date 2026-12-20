@@ -13,7 +13,7 @@ type Props = Record<string, string | number>;
 
 export const CONSENT_KEY = "p404-consent";
 const POSTHOG_KEY = process.env.NEXT_PUBLIC_POSTHOG_KEY || "";
-const POSTHOG_HOST = process.env.NEXT_PUBLIC_POSTHOG_HOST || "https://eu.i.posthog.com";
+const POSTHOG_HOST = process.env.NEXT_PUBLIC_POSTHOG_HOST || "https://us.i.posthog.com";
 const GA_ID = process.env.NEXT_PUBLIC_GA_ID || "";
 const BLOCKED = new Set(["email", "phone", "name", "trxid", "password", "token"]);
 

@@ -39,6 +39,7 @@ const FEATURE: Record<string, string> = {
   omr_packs: 'Printable OMR packs',
   live_exams: 'Live ranked exams',
   mentor_access: 'Mentor inbox support',
+  mentor_priority: 'Priority human mentor',
   priority_mentor: 'Priority human mentor',
   exam_analytics: 'Detailed exam analytics',
 };
@@ -50,10 +51,11 @@ const humanizeFeature = (f: string) =>
 const humanizeBadge = (code?: string | null) => {
   if (!code) return null;
   return code
+    .toLowerCase()
     .replace(/_(\d{2})$/, " '$1")
     .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+    .replace(/\b[a-z]/g, (c) => c.toUpperCase())
+    .replace(/^(Hsc|Ssc)\b/, (c) => c.toUpperCase());
 };
 const bdt = (paisa: number | string) => Math.round(Number(paisa) / 100);
 export const invoiceOf = (paymentId: string) => `INV-${paymentId.slice(0, 8).toUpperCase()}`;
@@ -99,7 +101,7 @@ export async function loadCohorts(): Promise<PublicCohort[]> {
     planCode: c.plan_code ?? null,
     planName: c.plan_name ?? null,
     effectiveFeatures: Array.isArray(c.effective_features)
-      ? c.effective_features.map((f: string) => FEATURE[f] ?? f.replace(/_/g, ' '))
+      ? c.effective_features.map(humanizeFeature)
       : [],
     registrationOpensAt: c.registration_opens_at,
     registrationClosesAt: c.registration_closes_at,
@@ -142,16 +144,10 @@ export async function loadMine(token: string, plans: Plan[]) {
   return { subscription, transactions, activeCohortCodes: activeCohorts.map((c) => c.cohort_code) };
 }
 
-/** Validate a coupon / promo code for the chosen plan. */
-export async function checkCoupon(token: string | null, code: string, planCode: string) {
-  return call<{
-    valid: boolean;
-    code?: string;
-    discountPaisa?: number;
-    finalPaisa?: number;
-    percentOff?: number;
-    message?: string;
-  }>('/api/v2/billing/coupons/check', token ?? undefined, { code: code.trim().toUpperCase(), planCode });
+/** Checks a promo code against a plan for the signed-in learner; a refused code throws with the server's reason. */
+export async function checkCoupon(token: string, code: string, planCode: string) {
+  const d = await call<{ coupon: { code: string; discountPaisa: number; amountPaisa: number } }>('/api/v2/billing/coupons/check', token, { code, planCode });
+  return { code: d.coupon.code, discountBdt: takaOf(d.coupon.discountPaisa), finalBdt: takaOf(d.coupon.amountPaisa) };
 }
 
 /** Online checkout (SSLCommerz): returns the gateway page to send the learner to. */
