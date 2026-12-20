@@ -32,10 +32,30 @@ type V2Payment = { id: string; plan_code: string; provider: string; amount_paisa
 const ACCOUNT_TYPE: Record<string, string> = { personal: 'Send Money (Personal)', merchant: 'Payment (Merchant)', agent: 'Cash Out (Agent)' };
 const FEATURE: Record<string, string> = {
   ai_tutor: 'Unlimited AI tutor',
+  ai_bhaiya: 'Ask Bhaiya AI Tutor',
   unlimited_mocks: 'Unlimited full mock exams',
+  daily_live_mock: 'Daily live mock exams',
+  mistake_vault: 'Mistake Vault review',
   omr_packs: 'Printable OMR packs',
   live_exams: 'Live ranked exams',
   mentor_access: 'Mentor inbox support',
+  mentor_priority: 'Priority human mentor',
+  priority_mentor: 'Priority human mentor',
+  exam_analytics: 'Detailed exam analytics',
+};
+const humanizeFeature = (f: string) =>
+  FEATURE[f] ??
+  f
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+const humanizeBadge = (code?: string | null) => {
+  if (!code) return null;
+  return code
+    .toLowerCase()
+    .replace(/_(\d{2})$/, " '$1")
+    .replace(/_/g, ' ')
+    .replace(/\b[a-z]/g, (c) => c.toUpperCase())
+    .replace(/^(Hsc|Ssc)\b/, (c) => c.toUpperCase());
 };
 const bdt = (paisa: number | string) => Math.round(Number(paisa) / 100);
 export const invoiceOf = (paymentId: string) => `INV-${paymentId.slice(0, 8).toUpperCase()}`;
@@ -56,8 +76,8 @@ export async function loadPlans() {
   const d = await call<{ plans: V2Plan[]; manualAccounts?: { bkashNumber: string; bkashAccountType: string; nagadNumber: string; nagadAccountType: string; instructions: string }; onlineAvailable?: boolean }>('/api/v2/billing/plans');
   const plans: Plan[] = d.plans.map((p) => ({
     slug: p.code, tier: Number(p.price_paisa) === 0 ? 'free' : p.code, name: p.name, tagline: p.description || '', priceBdt: bdt(p.price_paisa), originalPriceBdt: null,
-    billingPeriod: period(p.period_days), durationDays: p.period_days, badgeText: p.batch_code || null,
-    features: p.features.map((f) => FEATURE[f] ?? f.replace(/_/g, ' ')),
+    billingPeriod: period(p.period_days), durationDays: p.period_days, badgeText: humanizeBadge(p.batch_code),
+    features: p.features.map(humanizeFeature),
     batchCode: p.batch_code ?? null,
     registrationOpensAt: p.registration_opens_at ?? null,
     registrationClosesAt: p.registration_closes_at ?? null,
@@ -81,7 +101,7 @@ export async function loadCohorts(): Promise<PublicCohort[]> {
     planCode: c.plan_code ?? null,
     planName: c.plan_name ?? null,
     effectiveFeatures: Array.isArray(c.effective_features)
-      ? c.effective_features.map((f: string) => FEATURE[f] ?? f.replace(/_/g, ' '))
+      ? c.effective_features.map(humanizeFeature)
       : [],
     registrationOpensAt: c.registration_opens_at,
     registrationClosesAt: c.registration_closes_at,
@@ -124,9 +144,20 @@ export async function loadMine(token: string, plans: Plan[]) {
   return { subscription, transactions, activeCohortCodes: activeCohorts.map((c) => c.cohort_code) };
 }
 
+/** Checks a promo code against a plan for the signed-in learner; a refused code throws with the server's reason. */
+export async function checkCoupon(token: string, code: string, planCode: string) {
+  const d = await call<{ coupon: { code: string; discountPaisa: number; amountPaisa: number } }>('/api/v2/billing/coupons/check', token, { code, planCode });
+  return { code: d.coupon.code, discountBdt: takaOf(d.coupon.discountPaisa), finalBdt: takaOf(d.coupon.amountPaisa) };
+}
+
 /** Online checkout (SSLCommerz): returns the gateway page to send the learner to. */
-export async function startOnline(token: string, planCode: string, phone?: string) {
-  const d = await call<{ gatewayUrl?: string }>('/api/v2/billing/checkout', token, { planCode, provider: 'sslcommerz', ...(phone ? { phone } : {}) });
+export async function startOnline(token: string, planCode: string, phone?: string, couponCode?: string) {
+  const d = await call<{ gatewayUrl?: string }>('/api/v2/billing/checkout', token, {
+    planCode,
+    provider: 'sslcommerz',
+    ...(phone ? { phone } : {}),
+    ...(couponCode ? { couponCode } : {}),
+  });
   if (!d.gatewayUrl) throw new Error('Could not start online payment.');
   return d.gatewayUrl;
 }
@@ -136,9 +167,12 @@ export async function startOnline(token: string, planCode: string, phone?: strin
  *  and when that amount runs out. Asking again with the same plan, wallet and number returns the same open checkout. */
 export interface ManualCheckout { paymentId: string; planSlug: string; wallet: 'bkash' | 'nagad'; phone: string;
   amountPaisa: number; matchDiscountPaisa: number; expiresAt: string | null }
-export async function openManual(token: string, planCode: string, wallet: 'bkash' | 'nagad', phone: string): Promise<ManualCheckout> {
+export async function openManual(token: string, planCode: string, wallet: 'bkash' | 'nagad', phone: string, couponCode?: string): Promise<ManualCheckout> {
   const d = await call<{ paymentId: string; amountPaisa: number; matchDiscountPaisa?: number; expiresAt?: string }>(
-    '/api/v2/billing/checkout', token, { planCode, provider: 'manual', wallet, phone });
+    '/api/v2/billing/checkout',
+    token,
+    { planCode, provider: 'manual', wallet, phone, ...(couponCode ? { couponCode } : {}) },
+  );
   return { paymentId: d.paymentId, planSlug: planCode, wallet, phone, amountPaisa: Number(d.amountPaisa),
     matchDiscountPaisa: Number(d.matchDiscountPaisa ?? 0), expiresAt: d.expiresAt ?? null };
 }

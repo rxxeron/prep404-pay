@@ -3,8 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { identify, track } from './components/analytics';
 import { AccessBar, useAccessPrefs } from './access-bar';
-import { bnDigits, dict, fmt } from './i18n';
+import { bnDigits, dict, fmt, shortDate, translate } from './i18n';
 import {
+  checkCoupon,
   loadCohorts,
   loadMine,
   loadPlans,
@@ -122,11 +123,16 @@ export default function StandalonePayPage() {
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [gatewayBusy, setGatewayBusy] = useState<boolean>(false);
   const [gatewayResult, setGatewayResult] = useState<{ status: string; invoice: string } | null>(null);
+  const [couponInput, setCouponInput] = useState<string>('');
+  const [couponBusy, setCouponBusy] = useState<boolean>(false);
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountBdt: number; finalBdt: number } | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
   const [tab, setTab] = useState<'online' | 'manual'>('manual');
   const [specialPlan, setSpecialPlan] = useState<'access' | 'free' | null>(null);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [prefs, setPrefs] = useAccessPrefs();
   const t = dict[prefs.lang];
+  const tr = (s: string) => translate(prefs.lang, s);
   const num = (v: string | number) => (prefs.lang === 'bn' ? bnDigits(String(v)) : String(v));
   const money = (v: number) => `৳${num(v.toLocaleString('en-US'))}`;
   // the amount to send is shown to the paisa, since the wallet SMS has to match it exactly
@@ -137,6 +143,16 @@ export default function StandalonePayPage() {
     () => paidPlans.find((p) => p.slug === selectedSlug) || paidPlans[0] || null,
     [paidPlans, selectedSlug],
   );
+
+  // a code is checked for one plan and one learner, so changing either drops it and any check still on its way
+  const couponGenRef = React.useRef(0);
+  const planSlug = selectedPlan?.slug;
+  useEffect(() => {
+    couponGenRef.current++;
+    setAppliedCoupon(null);
+    setCouponError(null);
+    setCouponBusy(false);
+  }, [planSlug, accessToken]);
 
   const setManual = useCallback((m: SavedCheckout | null) => {
     if (!m) manualGenRef.current++;
@@ -273,12 +289,29 @@ export default function StandalonePayPage() {
         const paid = data.plans.filter((p: Plan) => p.tier !== 'free' && p.priceBdt > 0);
         if (paid.length > 0) {
           setSelectedSlug((cur) => {
+            const key = cur.toLowerCase();
             if (paid.some((p: Plan) => p.slug === cur)) return cur;
-            const loose = paid.find((p: Plan) => p.tier === cur || p.slug.startsWith(cur));
+            const seasonMatch = paid.find(
+              (p: Plan) =>
+                p.slug.toLowerCase() === `${key}_season` ||
+                (p.slug.toLowerCase().includes(key) && p.slug.toLowerCase().includes('season')),
+            );
+            if (seasonMatch) return seasonMatch.slug;
+            const loose = paid.find(
+              (p: Plan) =>
+                p.tier.toLowerCase() === key ||
+                p.slug.toLowerCase().includes(key) ||
+                p.name.toLowerCase().includes(key),
+            );
             return loose ? loose.slug : paid[0].slug;
           });
         }
-        if (data.accounts) setAccounts(data.accounts);
+        if (data.accounts) {
+          const { bkashNumber, nagadNumber } = data.accounts;
+          setAccounts(data.accounts);
+          // start on a wallet that can take the money, unless a checkout is already open on the other
+          if (!manualRef.current && !bkashNumber !== !nagadNumber) setPaymentMethod(bkashNumber ? 'bKash' : 'Nagad');
+        }
         setCheckoutMode(data.checkoutMode);
         if (data.checkoutMode === 'live_gateway') setTab('online');
       } catch {
@@ -384,7 +417,7 @@ export default function StandalonePayPage() {
   const handleJoinCohort = async (cohortCode: string) => {
     const token = accessTokenRef.current;
     if (!token) {
-      setError('Sign in first to enroll in a cohort.');
+      setError(tr('Sign in first to enroll in a cohort.'));
       return;
     }
     if (cohortBusyCode !== null) return;
@@ -394,7 +427,7 @@ export default function StandalonePayPage() {
     try {
       await registerForCohort(token, cohortCode);
       if (accessTokenRef.current !== token) return;
-      setCohortNotice(`Joined cohort ${cohortCode}! Your benefits are now active.`);
+      setCohortNotice('Joined! Your benefits are now active.');
       await loadAccountAndBilling(token);
       await refreshCohorts();
     } catch (err: any) {
@@ -418,14 +451,14 @@ export default function StandalonePayPage() {
   };
 
   const handleGatewayCheckout = async () => {
-    if (!accessToken || !selectedPlan) return;
+    if (!accessToken || !selectedPlan || couponBusy) return;
     setError(null);
     setGatewayResult(null);
     track('payment_started', { method: 'gateway' });
     const phone = normalizeBdPhone(payerAccount);
     setGatewayBusy(true);
     try {
-      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined);
+      const gatewayUrl = await startOnline(accessToken, selectedPlan.slug, isValidBdPhone(phone) ? phone : undefined, appliedCoupon?.code);
       window.location.assign(safeHttpsRedirect(gatewayUrl));
     } catch (err: any) {
       track('payment_result', { status: 'failed' });
@@ -434,9 +467,45 @@ export default function StandalonePayPage() {
     }
   };
 
+  // an open or starting payment has its price set; changing the code would also drop the form that takes its TrxID
+  const couponLocked = couponBusy || opening || submitting || gatewayBusy || !!manual;
+
+  const applyCoupon = async () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!selectedPlan || !code || couponLocked) return;
+    if (!accessToken) {
+      setCouponError('Sign in to use a promo code.');
+      return;
+    }
+    const gen = ++couponGenRef.current;
+    setCouponBusy(true);
+    setCouponError(null);
+    try {
+      const coupon = await checkCoupon(accessToken, code, selectedPlan.slug);
+      if (couponGenRef.current !== gen) return;
+      setAppliedCoupon(coupon);
+    } catch (err: any) {
+      if (couponGenRef.current !== gen) return;
+      setAppliedCoupon(null);
+      // the server's wrong-plan message lists internal plan codes
+      setCouponError(err?.code === 'coupon_wrong_plan' ? 'This code doesn’t work on this plan.' : err?.message || 'Could not check this code. Try again.');
+    } finally {
+      if (couponGenRef.current === gen) setCouponBusy(false);
+    }
+  };
+
+  const removeCoupon = () => {
+    if (couponLocked) return;
+    couponGenRef.current++;
+    setCouponBusy(false);
+    setAppliedCoupon(null);
+    setCouponInput('');
+    setCouponError(null);
+  };
+
   /** Step 1: open the checkout first, so the learner sees the exact amount and deadline before sending anything. */
   const handleOpenManual = async () => {
-    if (!accessToken || !selectedPlan || opening || submitting) return;
+    if (!accessToken || !selectedPlan || opening || submitting || couponBusy) return;
     setError(null);
     setSuccessInfo(null);
     const normalizedPhone = normalizeBdPhone(payerAccount);
@@ -449,7 +518,7 @@ export default function StandalonePayPage() {
     const token = accessToken;
     const gen = manualGenRef.current;
     try {
-      const m = await openManual(token, selectedPlan.slug, walletKey, normalizedPhone);
+      const m = await openManual(token, selectedPlan.slug, walletKey, normalizedPhone, appliedCoupon?.code);
       // signed out, switched account or started over while waiting: this amount is no longer wanted
       if (accessTokenRef.current !== token || manualGenRef.current !== gen) return;
       setManual({ ...m, account: accountOf(token) });
@@ -501,6 +570,11 @@ export default function StandalonePayPage() {
   const isMerchant = /\bmerchant\b/i.test(activeAccountType);
   const ussdCode = isBkash ? '*247#' : '*167#';
   const onlineAvailable = checkoutMode === 'live_gateway';
+  // with no number to send to there is nothing to pay into; a checkout already open keeps its TrxID form
+  const numberFor = { bKash: accounts.bkashNumber, Nagad: accounts.nagadNumber };
+  const noWallets = plans.length > 0 && !accounts.bkashNumber && !accounts.nagadNumber;
+  const sendMoneyOff = noWallets && !manual;
+  const closed = tab === 'online' ? !onlineAvailable : sendMoneyOff;
   const trxClean = providerTrxId.trim();
   const trxLooksRight = /^[A-Za-z0-9]{8,12}$/.test(trxClean);
   const manualAmount = manual ? takaOf(manual.amountPaisa) : null;
@@ -510,7 +584,7 @@ export default function StandalonePayPage() {
     ? new Date(manual.expiresAt).toLocaleTimeString(prefs.lang === 'bn' ? 'bn-BD' : 'en-BD', { hour: 'numeric', minute: '2-digit' })
     : null;
   // what the summary shows as the total: the exact amount to send once it's known
-  const totalBdt = tab === 'manual' && manualAmount !== null ? manualAmount : selectedPlan?.priceBdt ?? 0;
+  const totalBdt = tab === 'manual' && manualAmount !== null ? manualAmount : appliedCoupon?.finalBdt ?? selectedPlan?.priceBdt ?? 0;
   const discount =
     selectedPlan?.originalPriceBdt && selectedPlan.originalPriceBdt > selectedPlan.priceBdt
       ? selectedPlan.originalPriceBdt - selectedPlan.priceBdt
@@ -653,7 +727,7 @@ export default function StandalonePayPage() {
   }
 
   return (
-    <div className="min-h-screen pb-28">
+    <div className="min-h-screen pb-10">
       <header className="sticky top-0 z-40 border-b border-[var(--line)] bg-[var(--card)]/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4">
           <a href={WEB_URL} className="flex items-center gap-2.5">
@@ -693,7 +767,11 @@ export default function StandalonePayPage() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-5 py-10">
+      <div className="mx-auto flex max-w-6xl justify-end px-5 pt-4">
+        <AccessBar prefs={prefs} setPrefs={setPrefs} t={t} />
+      </div>
+
+      <main className="mx-auto max-w-6xl px-5 pb-10 pt-4">
         {error && (
           <div role="alert" className="mb-6 rounded-2xl bg-[var(--bad-soft)] p-4 text-sm font-medium text-[var(--bad)]">
             {error}
@@ -721,7 +799,7 @@ export default function StandalonePayPage() {
             <div className="space-y-8">
               <div>
                 <h1 className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">
-                  {t.upgradeTo} {selectedPlan?.name ?? 'Prep404'}
+                  {t.upgradeTo} {selectedPlan ? tr(selectedPlan.name) : 'Prep404'}
                 </h1>
                 <p className="mt-3 text-[var(--muted)]">{t.subtitle}</p>
               </div>
@@ -753,30 +831,30 @@ export default function StandalonePayPage() {
                             selected ? 'border-[var(--brand)] bg-[var(--brand)] ring-4 ring-inset ring-[var(--card)]' : 'border-[var(--line)]'
                           }`}
                         />
-                        <div className="pr-7 font-bold">{plan.name}</div>
+                        <div className="pr-7 font-bold">{tr(plan.name)}</div>
                         <div className="mt-2 flex items-baseline gap-2">
                           <span className="font-display text-3xl font-extrabold">{money(plan.priceBdt)}</span>
                           {pct > 0 && (
                             <span className="text-sm text-[var(--muted)] line-through">{money(plan.originalPriceBdt as number)}</span>
                           )}
                         </div>
-                        <div className="mt-1 text-sm text-[var(--muted)]">{plan.tagline || plan.billingPeriod}</div>
+                        <div className="mt-1 text-sm text-[var(--muted)]">{tr(plan.tagline || plan.billingPeriod)}</div>
                         {plan.registrationStatus && plan.registrationStatus !== 'always_open' && (
                           <div className="mt-1 text-xs font-semibold text-[var(--brand)]">
                             {plan.registrationStatus === 'closed'
-                              ? 'Registration closed'
+                              ? tr('Registration closed')
                               : plan.registrationStatus === 'upcoming'
                                 ? plan.registrationOpensAt
-                                  ? `Opens ${new Date(plan.registrationOpensAt).toLocaleDateString()}`
-                                  : 'Opening soon'
+                                  ? fmt(tr('Opens {d}'), { d: shortDate(prefs.lang, plan.registrationOpensAt) })
+                                  : tr('Opening soon')
                                 : plan.registrationClosesAt
-                                  ? `Deadline ${new Date(plan.registrationClosesAt).toLocaleDateString()}`
-                                  : 'Registration open'}
+                                  ? fmt(tr('Deadline {d}'), { d: shortDate(prefs.lang, plan.registrationClosesAt) })
+                                  : tr('Registration open')}
                           </div>
                         )}
                         {(pct > 0 || plan.badgeText) && (
                           <span className="mt-3 inline-block rounded-full bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-bold text-[var(--ok)]">
-                            {pct > 0 ? `${t.save} ${num(pct)}%` : plan.badgeText}
+                            {pct > 0 ? `${t.save} ${num(pct)}%` : tr(plan.badgeText ?? '')}
                           </span>
                         )}
                       </button>
@@ -789,9 +867,9 @@ export default function StandalonePayPage() {
                 <section className={`${card} p-6 sm:p-7`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h2 className="font-display text-xl font-bold">Batches &amp; Open Cohorts</h2>
+                      <h2 className="font-display text-xl font-bold">{tr('Batches & Open Cohorts')}</h2>
                       <p className="mt-1 text-xs text-[var(--muted)]">
-                        Register during an open window or unlock included cohort benefits via your plan.
+                        {tr('Register during an open window or unlock included cohort benefits via your plan.')}
                       </p>
                     </div>
                     {cohortsError && (
@@ -800,7 +878,7 @@ export default function StandalonePayPage() {
                         onClick={() => void refreshCohorts()}
                         className="rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-bold"
                       >
-                        Retry
+                        {tr('Retry')}
                       </button>
                     )}
                   </div>
@@ -810,7 +888,7 @@ export default function StandalonePayPage() {
                     </div>
                   )}
                   {cohortNotice && (
-                    <div className="mt-3 rounded-xl bg-[var(--ok-soft)] p-3 text-xs font-bold text-[var(--ok)]">{cohortNotice}</div>
+                    <div className="mt-3 rounded-xl bg-[var(--ok-soft)] p-3 text-xs font-bold text-[var(--ok)]">{tr(cohortNotice)}</div>
                   )}
                   <div className="mt-4 grid gap-3 sm:grid-cols-2">
                     {cohorts.map((c) => {
@@ -820,21 +898,21 @@ export default function StandalonePayPage() {
                         <div key={c.code} className="flex flex-col justify-between rounded-2xl border border-[var(--line)] bg-[var(--soft)] p-4">
                           <div>
                             <div className="flex items-start justify-between gap-2">
-                              <div className="font-bold">{c.name}</div>
+                              <div className="font-bold">{tr(c.name)}</div>
                               <span className="rounded-full bg-[var(--card)] px-2.5 py-0.5 text-[10px] font-bold uppercase text-[var(--brand)]">
-                                {c.registrationStatus}
+                                {tr(c.registrationStatus).replace('_', ' ')}
                               </span>
                             </div>
-                            {c.batchName && <div className="mt-0.5 text-xs text-[var(--muted)]">{c.batchName}</div>}
+                            {c.batchName && <div className="mt-0.5 text-xs text-[var(--muted)]">{tr(c.batchName)}</div>}
                             <div className="mt-1 text-xs text-[var(--muted)]">
-                              Reg: {new Date(c.registrationOpensAt).toLocaleDateString()} – {new Date(c.registrationClosesAt).toLocaleDateString()}
-                              {c.seatsRemaining !== null ? ` · ${c.seatsRemaining} seats left` : ''}
+                              {fmt(tr('Registration: {a} – {b}'), { a: shortDate(prefs.lang, c.registrationOpensAt), b: shortDate(prefs.lang, c.registrationClosesAt) })}
+                              {c.seatsRemaining !== null ? ` · ${fmt(tr('{n} seats left'), { n: num(c.seatsRemaining) })}` : ''}
                             </div>
                             {c.effectiveFeatures.length > 0 && (
                               <div className="mt-2 flex flex-wrap gap-1">
                                 {c.effectiveFeatures.map((feat) => (
                                   <span key={feat} className="rounded-md bg-[var(--card)] px-2 py-0.5 text-[11px] font-semibold">
-                                    {feat}
+                                    {tr(feat)}
                                   </span>
                                 ))}
                               </div>
@@ -843,7 +921,7 @@ export default function StandalonePayPage() {
                           <div className="mt-3">
                             {enrolled ? (
                               <span className="inline-block rounded-xl bg-[var(--ok-soft)] px-3 py-1.5 text-xs font-bold text-[var(--ok)]">
-                                Benefits Active ✓
+                                {tr('Benefits Active ✓')}
                               </span>
                             ) : isOpen && c.allowFreeSelfEnroll ? (
                               <button
@@ -852,7 +930,7 @@ export default function StandalonePayPage() {
                                 onClick={() => void handleJoinCohort(c.code)}
                                 className="rounded-xl bg-[var(--brand)] px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50"
                               >
-                                {cohortBusyCode === c.code ? 'Enrolling…' : 'Join Cohort'}
+                                {tr(cohortBusyCode === c.code ? 'Enrolling…' : 'Join Cohort')}
                               </button>
                             ) : isOpen && c.planCode ? (
                               <button
@@ -860,11 +938,11 @@ export default function StandalonePayPage() {
                                 onClick={() => setSelectedSlug(c.planCode!)}
                                 className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-xs font-bold"
                               >
-                                Included with {c.planName || c.planCode}
+                                {fmt(tr('Included with {p}'), { p: tr(c.planName || c.planCode) })}
                               </button>
                             ) : (
                               <span className="text-xs text-[var(--muted)]">
-                                {c.registrationStatus === 'upcoming' ? 'Opening soon' : 'Staff assigned / closed'}
+                                {tr(c.registrationStatus === 'upcoming' ? 'Opening soon' : 'Staff assigned / closed')}
                               </span>
                             )}
                           </div>
@@ -882,7 +960,7 @@ export default function StandalonePayPage() {
                     <h2 className="font-display text-xl font-bold">{t.account}</h2>
                     <p className="mt-1 text-sm text-[var(--muted)]">
                       {accessToken
-                        ? `${t.signedInAs} ${userEmail || '—'} · ${t.currentPlan}: ${subscription?.planName || 'Free'}`
+                        ? `${t.signedInAs} ${userEmail || '—'} · ${t.currentPlan}: ${tr(subscription?.planName || 'Free')}`
                         : t.accountHint}
                     </p>
                   </div>
@@ -919,10 +997,58 @@ export default function StandalonePayPage() {
               {/* Payment */}
               <section className={`${card} p-6 sm:p-7`}>
                 <h2 className="font-display text-xl font-bold">{t.howPay}</h2>
+
+                {/* Promo / Coupon Code */}
+                {selectedPlan && (
+                  <div className="mt-4 rounded-2xl border border-[var(--line)] bg-[var(--soft)] p-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={couponInput}
+                        onChange={(e) => {
+                          setCouponInput(e.target.value.toUpperCase());
+                          setCouponError(null);
+                        }}
+                        placeholder={tr('Promo / coupon code (optional)')}
+                        aria-label={tr('Promo / coupon code (optional)')}
+                        className="h-11 min-w-[180px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 font-mono text-sm uppercase focus:border-[var(--brand)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={couponLocked || !couponInput.trim()}
+                        onClick={() => void applyCoupon()}
+                        className="min-h-11 rounded-xl bg-[var(--brand)] px-4 text-sm font-bold text-white disabled:opacity-50"
+                      >
+                        {tr(couponBusy ? 'Checking…' : 'Apply')}
+                      </button>
+                      {appliedCoupon && (
+                        <button
+                          type="button"
+                          disabled={couponLocked}
+                          onClick={removeCoupon}
+                          className="disabled:opacity-50 min-h-11 rounded-xl border border-[var(--line)] px-3 text-xs font-semibold"
+                        >
+                          {tr('Remove')}
+                        </button>
+                      )}
+                    </div>
+                    {appliedCoupon && (
+                      <p role="status" className="mt-2 text-xs font-semibold text-[var(--ok)]">
+                        {fmt(tr('{c} applied: {d} off'), { c: appliedCoupon.code, d: exactMoney(appliedCoupon.discountBdt) })}
+                      </p>
+                    )}
+                    {manual && (
+                      <p className="mt-2 text-xs text-[var(--muted)]">
+                        {tr('The promo code can’t change while a payment is open. If you already sent the money, enter its TrxID below.')}
+                      </p>
+                    )}
+                    {couponError && <p role="alert" className="mt-2 text-xs font-semibold text-[var(--bad)]">{tr(couponError)}</p>}
+                  </div>
+                )}
                 <div role="tablist" className="mt-5 grid grid-cols-2 gap-1 rounded-2xl bg-[var(--soft)] p-1.5">
                   {(
                     [
-                      ['online', t.payOnline, t.payOnlineSub],
+                      ['online', t.payOnline, loadingPlans || onlineAvailable ? t.payOnlineSub : t.payOnlineOffSub],
                       ['manual', t.sendMoney, t.sendMoneySub],
                     ] as const
                   ).map(([key, title, sub]) => (
@@ -957,7 +1083,7 @@ export default function StandalonePayPage() {
                         </div>
                       ))}
                     </div>
-                    <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{onlineAvailable ? t.onlineNote : t.onlineOff}</p>
+                    <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{onlineAvailable ? t.onlineNote : noWallets ? t.payClosed : t.onlineOff}</p>
                     {onlineAvailable && (
                       <label className="block">
                         <span className={label}>{t.mobileForReceipt}</span>
@@ -965,6 +1091,8 @@ export default function StandalonePayPage() {
                       </label>
                     )}
                   </div>
+                ) : sendMoneyOff ? (
+                  <p role="tabpanel" className="mt-5 rounded-2xl bg-[var(--warn-soft)] p-4 text-sm font-medium">{t.payClosed}</p>
                 ) : (
                   <form id="manual-form" onSubmit={handleCheckoutSubmit} className="mt-5 space-y-6" role="tabpanel">
                     <div className="inline-flex rounded-full bg-[var(--soft)] p-1">
@@ -973,8 +1101,9 @@ export default function StandalonePayPage() {
                           key={m}
                           type="button"
                           aria-pressed={paymentMethod === m}
+                          disabled={!loadingPlans && !numberFor[m] && paymentMethod !== m}
                           onClick={() => setPaymentMethod(m)}
-                          className={`rounded-full px-5 py-2 text-sm font-bold transition ${paymentMethod === m ? 'text-white' : 'text-[var(--muted)]'}`}
+                          className={`rounded-full px-5 py-2 text-sm font-bold transition disabled:opacity-40 ${paymentMethod === m ? 'text-white' : 'text-[var(--muted)]'}`}
                           style={paymentMethod === m ? { background: m === 'bKash' ? '#E2136E' : '#EC1D24' } : undefined}
                         >
                           {m}
@@ -983,7 +1112,7 @@ export default function StandalonePayPage() {
                     </div>
                     <label className="block">
                       <span className={label}>{t.senderNumber}</span>
-                      <input type="tel" inputMode="tel" required value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
+                      <input type="tel" inputMode="tel" required readOnly={noWallets} value={payerAccount} onChange={(e) => setPayerAccount(e.target.value)} placeholder="01XXXXXXXXX" className={input} />
                     </label>
                     {!manual ? (
                       <p className="rounded-2xl bg-[var(--soft)] p-4 text-sm">{t.firstStep}</p>
@@ -1064,9 +1193,12 @@ export default function StandalonePayPage() {
                         )}
                       </label>
                     </div>
-                    <button type="button" onClick={() => setManual(null)} className="text-sm font-bold text-[var(--brand)] underline">
-                      {t.changeDetails}
-                    </button>
+                    {/* with no number set, a new amount can't be asked for, so leaving this form would lose it */}
+                    {!noWallets && (
+                      <button type="button" onClick={() => setManual(null)} className="text-sm font-bold text-[var(--brand)] underline">
+                        {t.changeDetails}
+                      </button>
+                    )}
                     </>
                     )}
                     <p className="text-xs text-[var(--muted)]">{t.never}</p>
@@ -1082,7 +1214,7 @@ export default function StandalonePayPage() {
                       <li key={tx.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
                         <div>
                           <div className="font-mono font-bold">
-                            {tx.invoiceNumber} · {tx.planName} · {money(tx.amountBdt)}
+                            {tx.invoiceNumber} · {tr(tx.planName)} · {money(tx.amountBdt)}
                           </div>
                           <div className="text-[var(--muted)]">
                             {tx.paymentMethod} · {tx.providerTrxId || '—'}
@@ -1113,8 +1245,8 @@ export default function StandalonePayPage() {
                     <img src="/prep404_square_logo_cream_sm.png" alt="Prep404 Logo" className="h-full w-full object-contain" />
                   </span>
                   <div>
-                    <div className="font-bold">{selectedPlan?.name ?? '—'}</div>
-                    <div className="text-sm text-[var(--muted)]">{selectedPlan?.billingPeriod}</div>
+                    <div className="font-bold">{selectedPlan ? tr(selectedPlan.name) : '—'}</div>
+                    <div className="text-sm text-[var(--muted)]">{tr(selectedPlan?.billingPeriod ?? '')}</div>
                   </div>
                 </div>
                 <dl className="mt-5 space-y-2.5 border-b border-[var(--line)] pb-4 text-sm">
@@ -1128,6 +1260,12 @@ export default function StandalonePayPage() {
                         {t.discount} ({num(savePct)}%)
                       </dt>
                       <dd className="text-[var(--ok)]">− {money(discount)}</dd>
+                    </div>
+                  )}
+                  {appliedCoupon && (
+                    <div className="flex justify-between">
+                      <dt className="text-[var(--muted)]">{fmt(tr('Promo code {c}'), { c: appliedCoupon.code })}</dt>
+                      <dd className="text-[var(--ok)]">− {exactMoney(appliedCoupon.discountBdt)}</dd>
                     </div>
                   )}
                   {tab === 'manual' && manual && manual.matchDiscountPaisa > 0 && (
@@ -1149,15 +1287,17 @@ export default function StandalonePayPage() {
                   type={tab === 'manual' ? 'submit' : 'button'}
                   form={tab === 'manual' ? 'manual-form' : undefined}
                   onClick={tab === 'online' ? primaryAction : undefined}
-                  disabled={!accessToken || !selectedPlan || submitting || opening || gatewayBusy || (tab === 'online' && !onlineAvailable)}
+                  disabled={!accessToken || !selectedPlan || submitting || opening || gatewayBusy || couponBusy || loadingPlans || closed || (tab === 'manual' && !activeNumber && !manual)}
                   className="mt-5 h-14 w-full rounded-2xl bg-[var(--brand)] font-bold text-white shadow-lg shadow-[var(--brand)]/25 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {!accessToken
+                  {closed && !loadingPlans
+                    ? t.payClosedBtn
+                    : !accessToken
                     ? t.signInFirst
                     : tab === 'online'
                       ? gatewayBusy
                         ? t.opening
-                        : fmt(t.payWith, { a: num(selectedPlan?.priceBdt ?? 0) })
+                        : fmt(t.payWith, { a: exactMoney(totalBdt).slice(1) })
                       : !manual
                         ? opening
                           ? t.gettingAmount
@@ -1166,7 +1306,18 @@ export default function StandalonePayPage() {
                           ? t.submitting
                           : fmt(t.submitTrx, { a: exactMoney(manualAmount ?? 0).slice(1), m: paymentMethod })}
                 </button>
-                <p className="mt-3 text-center text-xs text-[var(--muted)]">{t.agree}</p>
+                <p className="mt-3 text-center text-xs text-[var(--muted)]">
+                  {t.agree.split(/(\{\w+\})/).map((part) => {
+                    const page = part === '{terms}' ? 'terms' : part === '{refund}' ? 'refund' : null;
+                    return page ? (
+                      <a key={page} href={`${WEB_URL}/${page}`} target="_blank" rel="noopener" className="font-semibold underline">
+                        {t[page]}
+                      </a>
+                    ) : (
+                      part
+                    );
+                  })}
+                </p>
               </section>
 
               {selectedPlan && selectedPlan.features.length > 0 && (
@@ -1178,7 +1329,7 @@ export default function StandalonePayPage() {
                         <span className="text-[var(--ok)]" aria-hidden>
                           ✓
                         </span>
-                        {f}
+                        {tr(f)}
                       </li>
                     ))}
                   </ul>
@@ -1193,7 +1344,6 @@ export default function StandalonePayPage() {
         )}
       </main>
 
-      <AccessBar prefs={prefs} setPrefs={setPrefs} t={t} />
     </div>
   );
 }

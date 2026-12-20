@@ -69,7 +69,7 @@ export function AccessBar({
     <div
       role="toolbar"
       aria-label={t.access}
-      className="fixed bottom-5 right-5 z-50 flex items-center gap-1 rounded-full bg-[var(--plum-deep)] p-1.5 text-white shadow-2xl shadow-black/25"
+      className="flex items-center gap-1 rounded-full bg-[var(--plum-deep)] p-1 text-white"
     >
       <button
         type="button"
